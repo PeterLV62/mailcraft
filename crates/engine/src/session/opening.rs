@@ -32,12 +32,35 @@ impl Session {
         });
     }
 
+    /// What opens at the start, as File › Options › Start in says (issue #172), when it's still
+    /// there: the first account's Inbox otherwise (a folder since deleted, an account removed).
+    pub fn start_view(&self) -> View {
+        let place = match &self.prefs.start_in {
+            StartIn::Last => self.prefs.last_open.as_ref(),
+            other => Some(other),
+        };
+        let view = match place {
+            Some(StartIn::AllInboxes) if !self.accounts.is_empty() => Some(View::Unified { role: FolderRole::Inbox }),
+            Some(StartIn::Folder { account, folder }) if self.folder(account, folder).is_some() => {
+                Some(View::Folder { account: account.clone(), folder: folder.clone() })
+            }
+            _ => None,
+        };
+        view.unwrap_or_else(|| self.default_view())
+    }
+
     /// What drops of message files on folders did, since last asked.
     pub fn take_filed(&mut self) -> Vec<Filed> {
         std::mem::take(&mut self.filed)
     }
 
     pub fn open_view(&mut self, view: View) {
+        // Kept for File › Options › Start in › The folder open last (issue #172).
+        match &view {
+            View::Folder { account, folder } => self.prefs.last_open = Some(StartIn::Folder { account: account.clone(), folder: folder.clone() }),
+            View::Unified { role: FolderRole::Inbox } => self.prefs.last_open = Some(StartIn::AllInboxes),
+            _ => {}
+        }
         self.view = view;
         self.search = None;
         self.drop_search();
@@ -84,6 +107,13 @@ impl Session {
         }
     }
 
+    /// Seconds until the message waiting in the reading pane is marked read, while one is: the
+    /// window wakes then (issue #304), not at its next look.
+    pub fn read_due_in(&self) -> Option<u64> {
+        let (_, at) = self.read_due.as_ref()?;
+        Some(u64::try_from(at.saturating_sub(self.clock.now)).unwrap_or(0))
+    }
+
     /// How many times a message was shown in the reading pane (each one read from the cache and
     /// parsed): a held arrow key is one per frame, whatever the key repeat rate.
     pub fn messages_shown(&self) -> u64 {
@@ -93,6 +123,33 @@ impl Session {
     /// Select one message and show it in the reading pane (marked read as the options say).
     pub fn open_message(&mut self, key: &MessageKey) {
         self.show_message(key, true);
+    }
+
+    /// Show a message where it is (issue #273: its new-mail notification clicked): its folder
+    /// open unless the list shows it already (a unified Inbox, a search), the Focused or Other tab
+    /// that has it, a filter hiding it lifted, and it selected and shown. One no longer there
+    /// (moved, deleted) is said.
+    pub fn reveal_message(&mut self, key: &MessageKey) -> CmdResult {
+        let gone = || CmdError::Failed("that message isn't there any more".into());
+        if self.index_of(key).is_none() {
+            if self.folder(&key.account, &key.folder).is_none() {
+                return Err(gone());
+            }
+            self.open_view(View::Folder { account: key.account.clone(), folder: key.folder.clone() });
+        }
+        if self.index_of(key).is_none() && self.focus_split() {
+            self.focus_other = !self.focus_other;
+            self.refresh_list();
+        }
+        if self.index_of(key).is_none() && self.filter != ListFilter::All {
+            self.filter = ListFilter::All;
+            self.refresh_list();
+        }
+        if self.index_of(key).is_none() {
+            return Err(gone());
+        }
+        self.open_message(key);
+        Ok(serde_json::json!({"key": key.to_id()}))
     }
 
     /// Select one message and show it; `mark`: as the reading options say (else left as it is).
@@ -107,7 +164,8 @@ impl Session {
         self.focus = Some(key.clone());
         self.anchor = Some(key.clone());
         let thread = self.thread_of(key);
-        self.reading = Some(Reading { key: key.clone(), parsed: None, error: None, thread, warning: None, security: None, text_first: false });
+        let aside = self.sent_aside(key, &thread);
+        self.reading = Some(Reading { key: key.clone(), parsed: None, error: None, thread, aside, warning: None, security: None, text_first: false });
         if self.body.defer {
             // Read and parsed on another thread: the pane waits for it.
             self.defer_read(key);
@@ -118,7 +176,12 @@ impl Session {
             }
         }
         let unread = key.folder != OUTBOX && self.summary(key).is_some_and(|m| !m.flags.seen);
-        if mark && unread && self.prefs.mark_read_on_open {
+        // With the reading pane off, a chosen message isn't shown at all: only opening it in its
+        // own window reads it (#146, mail passed over with the arrow keys was marked read).
+        let shown = self.prefs.reading_pane != ReadingPane::Off;
+        // Nor in a folder chosen to keep its mail unread there (#203).
+        let kept = self.unread_folder_of(&key.account, &key.folder).is_some();
+        if mark && unread && shown && self.prefs.mark_read_on_open && !kept {
             match (self.prefs.read_in_pane, self.prefs.read_after_secs) {
                 (ReadInPane::Shown, 0) => self.mark_seen(key),
                 (ReadInPane::Shown, secs) => self.read_due = Some((key.clone(), self.clock.now.saturating_add(i64::from(secs.min(3600))))),
@@ -143,7 +206,16 @@ impl Session {
                 self.windows.remove(0);
             }
             let cached = self.body_raw(key);
-            let mut w = Reading { key: key.clone(), parsed: None, error: None, thread: Vec::new(), warning: None, security: None, text_first: false };
+            let mut w = Reading {
+                key: key.clone(),
+                parsed: None,
+                error: None,
+                thread: Vec::new(),
+                aside: Vec::new(),
+                warning: None,
+                security: None,
+                text_first: false,
+            };
             match cached {
                 Some(raw) => {
                     let (shown, security) = self.unwrap(key, &raw);

@@ -122,8 +122,17 @@ impl Worker {
             Job::FileMessages { folder, paths, .. } => self.file_messages(folder, paths),
             Job::FileCopies { folder, mail, moved, .. } => self.file_copies(folder, mail, moved),
             Job::FlushOutbox { .. } => self.flush_outbox(),
-            Job::SyncDav { .. } => self.sync_dav(),
+            // The pool raises the account's flag itself, whatever its thread is doing.
+            Job::CancelTransfers { .. } => {}
+            Job::SyncDav { .. } => self.sync_dav(None),
+            Job::ReadShared { people, .. } => self.read_shared(people),
             Job::SearchDirectory { query, .. } => self.search_directory(query),
+            Job::FetchPhoto { email, .. } => self.fetch_photo(email),
+            Job::ExpandGroups { addresses, .. } => self.expand_groups(addresses),
+            Job::GetServerRules { .. } => self.server_rules(None, &[]),
+            Job::SetServerRules { ops, drop_outlook_list, keywords, .. } => self.server_rules(Some((ops, drop_outlook_list)), &keywords),
+            Job::FreeBusy { people, from, to, .. } => self.free_busy(people, from, to),
+            Job::FindRooms { .. } => self.find_rooms(),
             // Only a JMAP server keeps the addresses its mail is sent from where a mail
             // program can ask for them.
             Job::FindIdentities { .. } => {
@@ -170,6 +179,7 @@ impl Worker {
             | Job::Index { .. }
             | Job::StopIndex { .. }
             | Job::ExportPst { .. }
+            | Job::ArchivePst { .. }
             | Job::DataFileHealth { .. }
             | Job::CompactDataFile { .. }
             | Job::CancelCompact { .. }
@@ -241,25 +251,35 @@ impl Worker {
         if let Some(r) = self.conn.as_ref().and_then(|c| c.vacation(set)) {
             return r;
         }
-        // IMAP: a Sieve script, through ManageSieve on the IMAP host.
-        let secret = self.secret()?;
-        let user = self.acc.login_name().to_string();
-        let mut s =
-            crate::sieve::Client::connect_trusting(&self.acc.imap, self.sieve_port, crate::stream::Trusted::of(&self.acc)).map_err(|e| match e {
-                NetError::Io(_) => NetError::No("this server doesn't offer automatic replies (no ManageSieve)".into()),
-                e => e,
-            })?;
-        if self.acc.oauth.is_some() {
-            s.login_xoauth2(&user, &secret)?;
-        } else {
-            s.login(&user, &secret)?;
-        }
+        // IMAP: a Sieve script, through ManageSieve on the IMAP host; the rules' changes wait.
+        let lock = self.sieve_lock.clone();
+        let _turn = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut s = self.sieve().map_err(|e| match e {
+            NetError::Io(_) => NetError::No("this server doesn't offer automatic replies (no ManageSieve)".into()),
+            e => e,
+        })?;
         if let Some(v) = set {
             s.set_vacation(v)?;
         }
         let v = s.vacation();
         s.logout();
         v
+    }
+
+    /// Signed in to the account's ManageSieve server, on the IMAP host: its automatic replies'
+    /// and rules' script (issue #243). A server that offers none fails to connect (`Io`).
+    pub(crate) fn sieve(&mut self) -> Result<crate::sieve::Client<crate::stream::Stream>> {
+        let secret = self.secret()?;
+        let user = self.acc.login_name().to_string();
+        let mut s = crate::sieve::Client::connect_trusting(&self.acc.imap, self.sieve_port, crate::stream::Trusted::of(&self.acc))?;
+        if self.acc.oauth.is_some() {
+            s.login_xoauth2(&user, &secret)?;
+        } else {
+            s.login(&user, &secret)?;
+        }
+        // Its automatic replies answer mail to any of its addresses (issue #330).
+        s.addresses = std::iter::once(&self.acc.email).chain(self.acc.identities.iter().map(|i| &i.email)).cloned().collect();
+        Ok(s)
     }
 
     pub(crate) fn report_vacation(&self, r: Result<mailcraft_model::job::Vacation>, failed: Option<String>) {
@@ -283,7 +303,7 @@ impl Worker {
         });
         for op in waiting {
             let touches = match &op {
-                Op::EmptyFolder { path: p } => p == path,
+                o if o.whole_folder().is_some() => o.whole_folder() == Some(path),
                 o if o.is_folder_op() => false,
                 o => o.keys().iter().any(|k| k.folder == path),
             };
@@ -326,8 +346,8 @@ impl Worker {
                             destinations.push(to.clone());
                         }
                         Op::CreateFolder { .. } | Op::DeleteFolder { .. } => relist = true,
-                        Op::EmptyFolder { path } => destinations.push(path.clone()),
-                        Op::SetFlag { .. } | Op::SetKeyword { .. } | Op::Expunge { .. } => {}
+                        Op::EmptyFolder { path } | Op::MarkFolderRead { path } => destinations.push(path.clone()),
+                        Op::SetFlag { .. } | Op::SetFollowUp { .. } | Op::SetReminder { .. } | Op::SetKeyword { .. } | Op::Expunge { .. } => {}
                     }
                     if let Err(e) = self.store.op_made(&self.acc.id, &mut waiting) {
                         self.notice(e.to_string());
@@ -398,5 +418,5 @@ impl Worker {
 
 /// Whether a change names a folder by its path (one a listing may not know yet).
 fn op_names_folder(op: &Op) -> bool {
-    op.is_folder_op() || matches!(op, Op::Move { .. } | Op::EmptyFolder { .. })
+    op.is_folder_op() || matches!(op, Op::Move { .. } | Op::EmptyFolder { .. } | Op::MarkFolderRead { .. })
 }

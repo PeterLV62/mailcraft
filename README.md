@@ -38,7 +38,7 @@ of your mail on your computer, so it works offline.
 - **Search:** works offline, with `from:`, `subject:`, `has:attachment`, `is:unread` and more.
 - **Calendar and people:** day, week and month views, meeting invitations, tasks, a To-Do Bar beside the mail, an address book, and CalDAV/CardDAV, with a mail account or on their own, from any such server (Nextcloud, Baïkal, SOGo, Radicale and others).
 - **Private and secure:** MailCraft talks only to your servers, always over TLS. Passwords stay in the system keychain. Remote pictures load only when you ask. S/MIME and OpenPGP sign and encrypt, and the message you're writing says whether everyone in it can receive it encrypted.
-- **Everywhere:** Windows, macOS, Linux and the browser (JMAP accounts only), in 16 interface languages.
+- **Everywhere:** Windows, macOS, Linux and the browser (JMAP accounts only), in 19 interface languages.
 - **Scriptable:** every action is a command with an id. The ribbon, shortcuts, the CLI and `--cmd` all run the same commands.
 
 ## Install
@@ -62,6 +62,7 @@ cd apps/mailcraft-web && trunk serve           # browser: http://127.0.0.1:8774/
 
 - The CLI reads your password from `MAILCRAFT_PASSWORD`, or asks for it. It never stores it.
 - MailCraft keeps its data in `%APPDATA%\MailCraft` (Windows), `~/Library/Application Support/MailCraft` (macOS) or `~/.local/share/mailcraft` (Linux). To use another folder, pass `--data DIR` or set `MAILCRAFT_DATA`.
+- To back MailCraft up, copy two folders: that one (the account list and settings) and **MailCraft Files** in Documents, where each account's mail, contacts and calendar are in a `.mailcraft` file of its own. **File › Options › Data files** shows both, with **Open folder** for each; a portable copy has everything in `MailCraftData`. Copy them with MailCraft closed (**File › Exit**: closing the window can leave it running), or with a backup program that copies from a snapshot of the disk, as Time Machine does: a copy taken while MailCraft writes may not open. To bring a backup back, put both folders where they were, on that computer or another, before MailCraft starts; passwords aren't in them, so it asks for each again. **File › Open & Export › Export to Outlook data file** also saves an account as a `.pst` other mail programs open. MailCraft doesn't back itself up on a schedule.
 - To put the web build on your own site, see [hosting the web build](packaging/web/README.md).
 
 ## Documentation
@@ -74,15 +75,18 @@ cd apps/mailcraft-web && trunk serve           # browser: http://127.0.0.1:8774/
 - [What comes next](ROADMAP.md)
 - [What's still missing](docs/gaps.md)
 - [How MailCraft is built](docs/architecture.md)
+- [How the interface looks](docs/interface.md)
 - [How sync works](docs/sync.md)
 - [How test builds update themselves](docs/updates.md)
 - [Microsoft and Google sign-in](docs/oauth.md)
+- [AI assistants: MailCraft's MCP server](docs/mcp.md)
+- [MailCraft in an organisation: its profile](docs/organisations.md)
 - [Hosting the web build](packaging/web/README.md)
 
 ## Contribute
 
 - Start with [how MailCraft is built](docs/architecture.md).
-- Follow the project rules in [CLAUDE.md](CLAUDE.md): no crashes, no Microsoft assets, clean room.
+- Follow the project rules in [AGENTS.md](AGENTS.md): no crashes, no Microsoft assets, clean room.
 - Run `cargo xtask ci` before every commit.
 - To fuzz the parsers, see [fuzzing](fuzz/README.md).
 - The installer scripts live in [`packaging/`](packaging). The `Release` workflow (`release.yml`) runs them and publishes a release.
@@ -91,6 +95,6 @@ cd apps/mailcraft-web && trunk serve           # browser: http://127.0.0.1:8774/
 
 MailCraft is dual-licensed under MIT OR Apache-2.0.
 
-It is built on [`mail-parser`](https://github.com/stalwartlabs/mail-parser), [`mail-builder`](https://github.com/stalwartlabs/mail-builder), [`imap-proto`](https://github.com/djc/tokio-imap), [`lettre`](https://github.com/lettre/lettre), [`rustls`](https://github.com/rustls/rustls), [`html2text`](https://github.com/jugglerchris/rust-html2text), [`hayro`](https://github.com/LaurenzV/hayro) and [`egui`](https://github.com/emilk/egui). `.pst` files go through MailCraft's own crate, written from Microsoft's published specification.
+It is built on [`mail-parser`](https://github.com/stalwartlabs/mail-parser), [`mail-builder`](https://github.com/stalwartlabs/mail-builder), [`imap-proto`](https://github.com/djc/tokio-imap), [`rustls`](https://github.com/rustls/rustls), [`html2text`](https://github.com/jugglerchris/rust-html2text), [`hayro`](https://github.com/LaurenzV/hayro) and [`egui`](https://github.com/emilk/egui). `.pst` files go through MailCraft's own crate, written from Microsoft's published specification.
 
 Microsoft Outlook is a trademark of Microsoft. MailCraft is not affiliated with Microsoft and uses none of its code, icons or assets.

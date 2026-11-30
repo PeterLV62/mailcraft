@@ -6,7 +6,7 @@
 use super::*;
 
 /// A screen tall enough for File › Options' Reading group without scrolling.
-const SCREEN: egui::Vec2 = egui::vec2(1280.0, 1600.0);
+const SCREEN: egui::Vec2 = egui::vec2(1280.0, 2000.0);
 
 fn shows(ctx: &egui::Context, a: &mut MailApp, label: &str) -> bool {
     named(ctx, a, SCREEN).iter().any(|n| n.name() == Some(label))
@@ -62,6 +62,7 @@ fn plain_text_is_in_more_actions_the_view_ribbon_and_options() {
 
     // File › Options: read all mail as plain text.
     a.act(crate::Action::Backstage(crate::backstage::Page::Options));
+    options_part(&mut a, crate::backstage::Section::Mail);
     for _ in 0..2 {
         frame(&ctx, &mut a, vec![]);
     }

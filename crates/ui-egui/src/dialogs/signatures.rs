@@ -38,6 +38,9 @@ pub struct SignatureForm {
     /// issue #91): the code and its pictures, and the editor's text and look it made. Switched
     /// back with these unchanged, the code comes back as it was, its pictures too.
     kept_code: Option<(String, Vec<String>, String, mailcraft_engine::mime::rich::Styles)>,
+    /// The account's signatures and its defaults (for new messages, for replies) as the editor
+    /// opened: what Cancel puts back, a signature saved on switching or deleted in it included.
+    before: (Vec<mailcraft_engine::model::Signature>, Option<String>, Option<String>),
 }
 
 /// Whether HTML code shows pictures from the web (`<img src="https://…">`), which only the code
@@ -78,6 +81,7 @@ impl SignatureForm {
             picked: false,
             loaded: Value::Null,
             kept_code: None,
+            before: (config.signatures.clone(), config.signature_new.clone(), config.signature_reply.clone()),
         };
         f.load(s, first.as_deref());
         f
@@ -99,7 +103,11 @@ impl SignatureForm {
             Some(g) => g.name.clone(),
             None => self.free_name(),
         };
-        self.compose = Compose { id: crate::rich_edit::SIGNATURE_ID, account: self.account.clone(), body, styles, inline, ..Default::default() };
+        // Its text with no font of its own shows in the font for new messages, as it's sent in
+        // them (issue #267); its size stays MailCraft's own, the one a signature keeps.
+        let font = s.prefs.compose_font.clone();
+        self.compose =
+            Compose { id: crate::rich_edit::SIGNATURE_ID, account: self.account.clone(), body, styles, inline, font, ..Default::default() };
         self.editor = SignatureEditor(crate::rich_edit::Editor::new(crate::rich_edit::SIGNATURE_ID));
         self.code = code;
         self.pictures = pictures;
@@ -187,6 +195,29 @@ impl SignatureForm {
         self.loaded = self.params();
     }
 
+    /// Put the account's signatures and defaults back as they were when the editor opened (Cancel):
+    /// those made since go, those changed or deleted come back as they were.
+    fn put_back(&self, s: &Session, acts: &mut Vec<Action>) {
+        let Some(now) = s.account(&self.account).map(|a| &a.config) else { return };
+        let (before, new, reply) = &self.before;
+        let had = |n: &str| before.iter().any(|g| g.name.eq_ignore_ascii_case(n));
+        for g in now.signatures.iter().filter(|g| !had(&g.name)) {
+            acts.push(Action::Run("account.removeSignature", json!({"account": self.account, "name": g.name})));
+        }
+        for g in before.iter().filter(|g| now.signature_named(&g.name) != Some(*g)) {
+            let mut v = json!({"account": self.account, "name": g.name, "signature": g.text});
+            if !g.code.is_empty() {
+                v["code"] = json!(g.code);
+            } else if !g.html.is_empty() {
+                v["html"] = json!(g.html);
+            }
+            acts.push(Action::Run("account.setSignature", v));
+        }
+        if (&now.signature_new, &now.signature_reply) != (new, reply) {
+            acts.push(Action::Run("account.signatureDefaults", json!({"account": self.account, "new": new, "reply": reply})));
+        }
+    }
+
     /// To HTML code (the formatted signature's, to start from) or back to the editor (the
     /// code's text and look).
     pub fn switch(&mut self, to_code: bool) {
@@ -244,13 +275,14 @@ impl std::fmt::Debug for SignatureEditor {
     }
 }
 
-/// A picker of signature names, "(none)" first. Whether one was picked.
-fn default_picker(ui: &mut Ui, id: &str, label: String, names: &[String], value: &mut Option<String>) -> bool {
+/// A picker of signature names, "(none)" first, its label over it (they were beside, centred in
+/// 150 points and ending in colons). Whether one was picked.
+fn default_picker(ui: &mut Ui, t: &Tokens, id: &str, label: &str, names: &[String], value: &mut Option<String>) -> bool {
     let before = value.clone();
-    ui.horizontal(|ui| {
-        let l = ui.add_sized([150.0, 22.0], egui::Label::new(label));
+    crate::bidi::vertical(ui, |ui| {
+        label_over(ui, t, label);
         let none = tl!("(none)").to_string();
-        egui::ComboBox::from_id_salt(id)
+        let r = egui::ComboBox::from_id_salt(id)
             .width(240.0)
             .selected_text(value.clone().unwrap_or_else(|| none.clone()))
             .show_ui(ui, |ui| {
@@ -260,20 +292,23 @@ fn default_picker(ui: &mut Ui, id: &str, label: String, names: &[String], value:
                 }
             })
             .response
-            .labelled_by(l.id);
+            // Named as its label over it says (that's painted, not handed on).
+            .accessible_name(tl!(label));
+        let choices: Vec<Option<String>> = std::iter::once(None).chain(names.iter().cloned().map(Some)).collect();
+        crate::drop_down::keys(ui, &r, value, &choices);
     });
     *value != before
 }
 
 pub(super) fn draw(ui: &mut Ui, f: &mut SignatureForm, s: &Session, t: &Tokens, acts: &mut Vec<Action>) -> bool {
-    ui.set_width(520.0);
+    ui.set_width(crate::sizes::DIALOG_L);
     title(ui, t, "Signatures");
     // Which one: picked from the account's (the one being edited saved first), a new one, or
     // this one deleted.
     let mut pick: Option<Option<String>> = None;
     ui.horizontal(|ui| {
         let shown = if f.editing.is_some() { f.name.clone() } else { tl!("New signature").to_string() };
-        egui::ComboBox::from_id_salt("signature-pick")
+        let r = egui::ComboBox::from_id_salt("signature-pick")
             .width(220.0)
             .selected_text(shown)
             .show_ui(ui, |ui| {
@@ -287,6 +322,15 @@ pub(super) fn draw(ui: &mut Ui, f: &mut SignatureForm, s: &Session, t: &Tokens, 
             .response
             // Which signature is being edited: no label sits beside it.
             .accessible_name(tl!("Signature"));
+        let was = f.editing.as_deref().and_then(|e| f.names.iter().position(|n| e.eq_ignore_ascii_case(n)));
+        let mut at = was;
+        let all: Vec<Option<usize>> = (0..f.names.len()).map(Some).collect();
+        crate::drop_down::keys(ui, &r, &mut at, &all);
+        if at != was
+            && let Some(n) = at.and_then(|i| f.names.get(i))
+        {
+            pick = Some(Some(n.clone()));
+        }
         if ui.button(tl!("New")).clicked() {
             pick = Some(None);
         }
@@ -312,18 +356,17 @@ pub(super) fn draw(ui: &mut Ui, f: &mut SignatureForm, s: &Session, t: &Tokens, 
         }
         f.load(s, next.as_deref());
     }
-    ui.horizontal(|ui| {
-        ui.label(tl!("Name"));
-        ui.add(egui::TextEdit::singleline(&mut f.name).desired_width(240.0).char_limit(mailcraft_engine::model::signature::MAX_SIGNATURE_NAME));
-    });
-    ui.add_space(4.0);
-    // Formatted here, or HTML code made elsewhere (a business card in columns).
+    ui.add_space(6.0);
+    label_over(ui, t, "Name");
+    ui.add(crate::widgets::line_edit(&mut f.name).desired_width(f32::INFINITY).char_limit(mailcraft_engine::model::signature::MAX_SIGNATURE_NAME));
+    ui.add_space(6.0);
+    // Formatted here, or HTML code made elsewhere (a business card in columns): the segmented
+    // control every such choice has (it had a style of its own).
     let was_code = f.code.is_some();
     let mut code = was_code;
-    ui.horizontal(|ui| {
-        ui.selectable_value(&mut code, false, tl!("Formatted"));
-        ui.selectable_value(&mut code, true, tl!("HTML code"));
-    });
+    if let Some(i) = widgets::segmented(ui, t, "signature-kind", &[tl!("Formatted"), tl!("HTML code")], usize::from(code)) {
+        code = i == 1;
+    }
     if code != was_code {
         f.switch(code);
     }
@@ -335,7 +378,7 @@ pub(super) fn draw(ui: &mut Ui, f: &mut SignatureForm, s: &Session, t: &Tokens, 
     // Outlook's "Choose default signature", for this account.
     ui.add_space(8.0);
     let email = s.account(&f.account).map(|a| a.config.email.clone()).unwrap_or_default();
-    ui.label(RichText::new(tf!("Default signatures for {email}", email = email)).strong().small());
+    ui.label(RichText::new(tf!("Default signatures for {email}", email = email)).font(theme::semibold(crate::sizes::BODY)).color(t.text));
     let mut names = f.names.clone();
     if f.editing.is_none() && !f.is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(f.name.trim())) {
         names.push(f.name.trim().to_string());
@@ -346,8 +389,11 @@ pub(super) fn draw(ui: &mut Ui, f: &mut SignatureForm, s: &Session, t: &Tokens, 
         f.for_new.clone_from(&first);
         f.for_reply = first;
     }
-    f.picked |= default_picker(ui, "signature-new", tl!("New messages:").to_string(), &names, &mut f.for_new);
-    f.picked |= default_picker(ui, "signature-reply", tl!("Replies/forwards:").to_string(), &names, &mut f.for_reply);
+    ui.horizontal(|ui| {
+        f.picked |= default_picker(ui, t, "signature-new", "New messages", &names, &mut f.for_new);
+        ui.add_space(12.0);
+        f.picked |= default_picker(ui, t, "signature-reply", "Replies and forwards", &names, &mut f.for_reply);
+    });
     let problem = f.problem().filter(|_| !f.is_empty());
     if let Some(p) = &problem {
         ui.label(RichText::new(p.as_str()).color(t.danger).small());
@@ -363,6 +409,10 @@ pub(super) fn draw(ui: &mut Ui, f: &mut SignatureForm, s: &Session, t: &Tokens, 
             acts.push(Action::InsertSignature(Some(f.name.trim().to_string())));
         }
         return false;
+    }
+    // Cancel: nothing changed, what was saved on switching or deleted here included.
+    if cancel {
+        f.put_back(s, acts);
     }
     !cancel
 }

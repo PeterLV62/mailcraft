@@ -7,6 +7,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod addresses;
+pub mod app_link;
 pub mod dates;
 pub mod encoding;
 pub mod job;
@@ -19,11 +20,12 @@ mod account;
 mod folder;
 
 pub use account::{
-    AccountConfig, DavSettings, EWS_AUTODISCOVER, GRAPH_URL, MAX_AUTHORITY_BYTES, MAX_CHECK_MINUTES, MAX_TRUSTED_AUTHORITIES,
-    MAX_TRUSTED_CERTIFICATES, MAX_USER_AGENT, MICROSOFT_IMAP_CLOSED, MICROSOFT_NO_PASSWORDS, Security, ServerConfig, SignInMethod,
-    files_sent_mail_itself, is_certificate_fingerprint, microsoft_consumer, microsoft_password_account, oauth_provider_for, user_agent,
+    AccountConfig, DavSettings, DiscoverRules, EWS_AUTODISCOVER, GOOGLE_APP_PASSWORD_NEEDED, GOOGLE_APP_PASSWORDS, GRAPH_URL, MAX_AUTHORITY_BYTES,
+    MAX_CHECK_MINUTES, MAX_TRUSTED_AUTHORITIES, MAX_TRUSTED_CERTIFICATES, MAX_USER_AGENT, MICROSOFT_IMAP_CLOSED, MICROSOFT_NO_PASSWORDS, Security,
+    ServerConfig, SignInMethod, files_sent_mail_itself, google_mail, google_wants_app_password, is_certificate_fingerprint, microsoft_consumer,
+    microsoft_password_account, oauth_provider_for, user_agent,
 };
-pub use folder::{Folder, FolderRole, child_path, is_within, rebase_path, sort_folders};
+pub use folder::{Folder, FolderRole, child_path, is_orderable, is_within, pane_order, rebase_path, sort_folders};
 
 pub use account::signature;
 pub use addresses::{addr, contacts, lookalike};
@@ -36,8 +38,8 @@ pub use dates::zone;
 pub use encoding::path;
 pub use encoding::{base64, utf7};
 pub use job::{
-    Event, FailureKind, HeldKey, Job, LOCAL_CERTIFICATE, Op, PgpSignature, PgpWork, Private, REMOTE_CERTIFICATE, Revocation, Secret, SyncStatus,
-    UntrustedCertificate,
+    DirectoryPerson, Event, FailureKind, FollowUpDay, HeldKey, Job, LOCAL_CERTIFICATE, Op, PgpSignature, PgpWork, Private, REMOTE_CERTIFICATE,
+    Revocation, Secret, SyncStatus, UntrustedCertificate,
 };
 pub use path::file_name;
 pub use signature::Signature;

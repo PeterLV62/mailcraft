@@ -32,7 +32,7 @@ impl MailApp {
         }
     }
 
-    /// The status bar and the folder pane show how it goes from here.
+    /// The Activity panel and the folder pane show how it goes from here.
     pub(super) fn import_data_file(&mut self, path: String, again: bool, changes: Option<mailcraft_engine::Changes>, take_over: bool) {
         match self.session.run(
             "account.importPst",
@@ -45,6 +45,27 @@ impl MailApp {
                 self.ui.dialog = Some(Dialog::OpenDataFile { path });
             }
             Err(e) => self.session.notice(e.to_string(), true),
+        }
+    }
+
+    /// The file old mail is archived to, picked and put in the dialog asking for it: Clean up
+    /// old items, AutoArchive's settings, a folder's own.
+    pub(super) fn pick_archive_file(&mut self) {
+        let shown = match &self.ui.dialog {
+            Some(Dialog::Archive(f)) => f.path.clone(),
+            Some(Dialog::AutoArchive(f)) => f.rule.path.clone(),
+            Some(Dialog::FolderProperties { archive: Some(a), .. }) => a.rule.path.clone(),
+            _ => return,
+        };
+        let suggested =
+            if shown.trim().is_empty() { "archive.pst".to_string() } else { mailcraft_engine::model::file_name(shown.trim()).to_string() };
+        let Some(path) = self.services.save_path(&suggested) else { return };
+        let path = path.to_string_lossy().into_owned();
+        match self.ui.dialog.as_mut() {
+            Some(Dialog::Archive(f)) => f.path = path,
+            Some(Dialog::AutoArchive(f)) => f.rule.path = path,
+            Some(Dialog::FolderProperties { archive: Some(a), .. }) => a.rule.path = path,
+            _ => {}
         }
     }
 

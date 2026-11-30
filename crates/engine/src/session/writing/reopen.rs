@@ -5,6 +5,7 @@
 //! the original under a reply as it came, with what was changed in it; and the message it
 //! answers, which gets its Replied flag once it's sent. Saving it again replaces the saved copy.
 
+use mailcraft_model::messages::quoted::{self, Field};
 use mailcraft_model::thread::norm_id;
 
 use super::signatures::{signature_block, style_signature};
@@ -33,6 +34,8 @@ impl Session {
         // From an account that can send (not the data file it's in, whose copy stays as it is).
         let account = self.sending_account(key.account.clone());
         let mut c = self.compose_from_saved(&account, key, &raw)?;
+        // The follow-up it was kept with (issue #297).
+        c.follow_up = self.draft_follow_up(&c.draft_id);
         if account == key.account {
             c.draft = Some(key.clone());
         }
@@ -179,13 +182,15 @@ fn same_id(found: &str, id: &str) -> bool {
 /// The text of a saved message (`own`: its HTML without the original under it) into `c`, its
 /// formatting kept, and its signature as it went in when it was written as HTML code.
 fn own_text(c: &mut Compose, own: &str) {
+    let mut tables = Vec::new();
     let Some((before, code, after)) = mime::split_marked(own, mime::SIGNATURE_CLASS) else {
-        let (text, styles) = mime::rich::from_rich(&mime::html_to_rich(own));
+        let (text, styles) = super::tables::text_with_tables(own, &mut tables);
         c.body = text;
         c.styles = styles;
+        c.tables = tables;
         return;
     };
-    let (mut text, mut styles) = mime::rich::from_rich(&mime::html_to_rich(&before));
+    let (mut text, mut styles) = super::tables::text_with_tables(&before, &mut tables);
     // The `-- ` line above the code is the signature's own.
     if let Some(cut) = text.rfind('\n').filter(|i| text.get(i + 1..).is_some_and(|l| l.trim() == "--")).or_else(|| (text.trim() == "--").then_some(0))
     {
@@ -209,13 +214,14 @@ fn own_text(c: &mut Compose, own: &str) {
         mime::rich::append(&mut text, &mut styles, "\n", &mime::rich::Styles::plain("\n"));
     }
     mime::rich::append(&mut text, &mut styles, &block, &mime::rich::Styles::plain(&block));
-    let (rest, rest_styles) = mime::rich::from_rich(&mime::html_to_rich(&after));
+    let (rest, rest_styles) = super::tables::text_with_tables(&after, &mut tables);
     if !rest.trim().is_empty() {
         mime::rich::append(&mut text, &mut styles, "\n", &mime::rich::Styles::plain("\n"));
         mime::rich::append(&mut text, &mut styles, &rest, &rest_styles);
     }
     c.body = text;
     c.styles = styles;
+    c.tables = tables;
     c.signature = block;
     c.signature_code = code;
     c.signature_tag = tag.clone();
@@ -223,12 +229,13 @@ fn own_text(c: &mut Compose, own: &str) {
 }
 
 /// The line over the original of a reply (an empty paragraph drawn as a rule, which a saved
-/// message's HTML has as `<hr>`): above who sent it to whom and when.
+/// message's HTML has as `<hr>`): above who sent it to whom and when, in whichever language the
+/// reply was written (`From:`, `Von:`…).
 fn rule_over_quote(c: &mut Compose) {
     let lines: Vec<&str> = c.body.split('\n').collect();
     let at = (1..lines.len()).find(|&i| {
-        lines.get(i).is_some_and(|l| is_labelled(l, mime::markup::FROM_LABEL))
-            && lines.get(i + 1).is_some_and(|l| is_labelled(l, mime::markup::SENT_LABEL))
+        lines.get(i).is_some_and(|l| is_labelled(l, Field::From))
+            && lines.get(i + 1).is_some_and(|l| is_labelled(l, Field::Sent))
             && lines.get(i - 1).is_some_and(|l| l.trim().is_empty())
     });
     let Some(at) = at else { return };
@@ -238,7 +245,8 @@ fn rule_over_quote(c: &mut Compose) {
     }
 }
 
-/// Whether a line starts with a header label (`From:`) and the space after it, as a reply writes them.
-fn is_labelled(line: &str, label: &str) -> bool {
-    line.strip_prefix(label).is_some_and(|rest| rest.starts_with(' '))
+/// Whether a line starts with `field`'s label (`From:`, `Von:`…) and the space after it, as a
+/// reply writes them.
+fn is_labelled(line: &str, field: Field) -> bool {
+    quoted::label(line).is_some_and(|(f, end)| f == field && line.get(end..).is_some_and(|rest| rest.starts_with(' ')))
 }

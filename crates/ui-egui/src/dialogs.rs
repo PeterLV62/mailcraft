@@ -11,16 +11,25 @@ use crate::theme::{self, Tokens};
 use crate::{Action, Icon, widgets};
 
 mod accounts;
+mod archiving;
 mod backup;
 mod categories;
 mod closing;
+mod deleted;
 mod folders;
+mod frame;
 mod importing;
-mod mailbox;
+pub(crate) mod mailbox;
 mod organize;
 mod other;
+mod person;
 pub(crate) mod pim_dialogs;
 mod signatures;
+pub(crate) use categories::colour_name;
+pub(crate) use frame::{MAIN_FIRST, button_row, button_row_from};
+use frame::{buttons, close_row, danger_buttons, title_id};
+pub(crate) use frame::{dialog_frame, from_start, show};
+pub(crate) use frame::{field_error, label_over, title};
 #[cfg(test)]
 pub(crate) use signatures::has_web_pictures;
 mod writing;
@@ -28,11 +37,16 @@ mod writing;
 pub use accounts::*;
 use accounts::{addresses, dav, trust};
 pub use addresses::AddressForm;
+pub use archiving::{ArchiveForm, AutoArchiveForm, FolderArchiveForm, FolderMode};
 pub use backup::RestoreForm;
 pub use dav::DavForm;
 pub(crate) use importing::skip_line;
 pub use mailbox::*;
 pub use organize::*;
+pub(crate) use person::PEOPLE_OFFERED;
+pub use person::PersonForm;
+#[cfg(test)]
+pub(crate) use person::{PersonTab, lookup_id as person_lookup_id, search_id as person_search_id};
 pub use signatures::SignatureForm;
 pub use writing::*;
 
@@ -41,6 +55,8 @@ pub enum Dialog {
     AddAccount(Box<AccountForm>),
     /// Outlook's Select Names: the address book, to add people to To, Cc and Bcc.
     SelectNames(Box<NamesForm>),
+    /// Check Names' question: who a name typed is, of the people it could be (issue #211).
+    CheckNames(Box<CheckNamesForm>),
     /// Closing a message window with something written in it.
     SaveChanges,
     Password {
@@ -50,8 +66,11 @@ pub enum Dialog {
         user: String,
         password: String,
     },
+    /// Deleting for good, asked first: `count` messages, the selection's, or (`one`) a row's own
+    /// Delete button's message alone.
     ConfirmDelete {
         count: usize,
+        one: Option<mailcraft_engine::model::MessageKey>,
     },
     /// Closing MailCraft with messages being written (how many): save them as drafts?
     SaveOnClose(usize),
@@ -107,6 +126,8 @@ pub enum Dialog {
     MoveTo {
         filter: String,
         copy: bool,
+        /// The folder picked (its account and path), which Move moves the mail to.
+        chosen: Option<(String, String)>,
     },
     EmptySubject,
     /// Ctrl+Enter pressed in a message (issue #115): send it? `remember`: "Don't ask again".
@@ -137,13 +158,12 @@ pub enum Dialog {
     EditAccount(Box<EditForm>),
     /// An account's automatic replies.
     Vacation(Box<VacationForm>),
-    /// Empty Deleted Items or Junk for good (`for_good`), or Delete All in another folder:
-    /// everything to Deleted Items.
+    /// Empty Deleted Items or Junk, for good. (Delete All in another folder moves its mail to
+    /// Deleted Items at once, with Undo: nothing to ask.)
     ConfirmEmpty {
         account: String,
         folder: String,
         name: String,
-        for_good: bool,
     },
     /// Open someone else's calendar by their address (Outlook's Open Calendar).
     OpenSharedCalendar {
@@ -151,6 +171,16 @@ pub enum Dialog {
         error: Option<String>,
     },
     /// Subscribe to a calendar by its link (Outlook's Add Calendar › From Internet, issue #7).
+    /// One of the user's own meeting rooms added (File › Options › Online meetings): its name,
+    /// link, access code and the lines for the invitation (a form of four boxes packed into a
+    /// wrapping row of the settings, it was).
+    AddRoom {
+        name: String,
+        url: String,
+        code: String,
+        details: String,
+        error: Option<String>,
+    },
     SubscribeCalendar {
         url: String,
         name: String,
@@ -203,10 +233,40 @@ pub enum Dialog {
         total: usize,
         unread: usize,
         size: u64,
+        /// Its AutoArchive setting (issue #180); none where AutoArchive doesn't take the
+        /// account's mail.
+        archive: Option<Box<FolderArchiveForm>>,
     },
     Event(Box<crate::pim_dialogs::EventForm>),
     Task(Box<crate::pim_dialogs::TaskForm>),
+    /// Follow Up › Custom… on a flagged message of the To-Do Bar (issue #160).
+    FollowUp(Box<crate::pim_dialogs::FollowUpForm>),
+    /// Snooze › Choose a date… (issue #274).
+    Snooze(Box<crate::pim_dialogs::SnoozeForm>),
+    /// Propose new time, for a meeting the user is invited to (issue #238).
+    Propose(Box<crate::pim_dialogs::ProposeForm>),
+    /// Invitations in the Inbox the calendar hasn't got (issue #237).
+    WaitingInvites(Box<crate::pim_dialogs::WaitingForm>),
+    /// An occurrence of a repeating event opened (issue #241): that occurrence on its own, or
+    /// the series, as Outlook asks.
+    OpenRecurring {
+        uid: String,
+        occurrence: i64,
+        summary: String,
+    },
+    /// Forward or delegate a meeting the user is invited to (issues #234, #254): to whom.
+    PassMeeting(Box<crate::pim_dialogs::PassForm>),
+    /// Delete a meeting the user organizes (issue #235): the guests told, with a message, or not.
+    CancelMeeting(Box<crate::pim_dialogs::CancelForm>),
     Contact(Box<crate::pim_dialogs::ContactForm>),
+    /// Everything with one person (issue #178).
+    Person(Box<PersonForm>),
+    /// File › Info › Clean up old items: old mail archived to a data file (issue #179).
+    Archive(Box<ArchiveForm>),
+    /// File › Options › Data files › AutoArchive settings (issue #180).
+    AutoArchive(Box<AutoArchiveForm>),
+    /// AutoArchive is due, and asks first.
+    AutoArchiveDue,
     /// New folder (in `parent`), or rename `rename`.
     FolderName {
         account: String,
@@ -219,13 +279,21 @@ pub enum Dialog {
         account: String,
         folder: String,
         filter: String,
+        /// Where it's to go, picked in the list (issue #182): `Some(None)`, the top level.
+        chosen: Option<Option<String>>,
         error: Option<String>,
     },
+    /// Delete a folder for good: one in Deleted Items, or in an account without it. (Any other
+    /// goes to Deleted Items at once, with Undo.)
     DeleteFolder {
         account: String,
         folder: String,
         name: String,
-        permanent: bool,
+        error: Option<String>,
+    },
+    /// A task list to make on the calendars' server (issue #294): its name.
+    NewTaskList {
+        name: String,
         error: Option<String>,
     },
     /// A category made or changed ([`Dialog::new_category`], [`Dialog::edit_category`],
@@ -260,6 +328,9 @@ pub enum Dialog {
         text: String,
         /// An email whose sender doesn't add up.
         warning: Option<mailcraft_engine::model::lookalike::SenderWarning>,
+        /// The message and attachment it's of, for Open beside Close (as a picture's preview
+        /// has); none for a file dropped on the window.
+        open: Option<(mailcraft_engine::model::MessageKey, usize)>,
     },
 }
 
@@ -278,6 +349,12 @@ impl Dialog {
             stale: true,
             ..Default::default()
         }))
+    }
+
+    /// The address book for calendars (issue #140): people whose calendars open (`what` typed so
+    /// far), or a new calendar group of them.
+    pub fn names_for(purpose: NamesFor, what: &str) -> Dialog {
+        Dialog::SelectNames(Box::new(NamesForm { purpose, to: what.trim().to_string(), stale: true, ..Default::default() }))
     }
 
     /// A question that must be answered before going on, or a warning: read as an alert.
@@ -300,6 +377,12 @@ impl Dialog {
             )
     }
 
+    /// One only to look at, put away by a click beside it as well; any other keeps what's in it
+    /// until Escape or one of its buttons.
+    pub fn closes_on_a_click_beside(&self) -> bool {
+        matches!(self, Dialog::Preview { .. } | Dialog::Person(_))
+    }
+
     /// A question asked as MailCraft closes.
     pub fn about_closing(&self) -> bool {
         matches!(
@@ -315,15 +398,19 @@ impl Dialog {
 
     /// Dialogs that belong to the message being written (shown in its window when it has one).
     pub fn for_compose(&self) -> bool {
-        matches!(
-            self,
-            Dialog::SelectNames(_)
-                | Dialog::SaveChanges
-                | Dialog::EmptySubject
-                | Dialog::CtrlEnter { .. }
-                | Dialog::SendCheck(_)
-                | Dialog::WordCount(..)
-        ) || matches!(self, Dialog::Signature(f) if f.insert)
+        // The address book for a meeting's guests (issue #253) is the meeting form's, which isn't
+        // a message's: it shows, and gives the form back, where the form was.
+        matches!(self, Dialog::SelectNames(f) if f.purpose != NamesFor::Guests)
+            || matches!(
+                self,
+                Dialog::CheckNames(_)
+                    | Dialog::SaveChanges
+                    | Dialog::EmptySubject
+                    | Dialog::CtrlEnter { .. }
+                    | Dialog::SendCheck(_)
+                    | Dialog::WordCount(..)
+            )
+            || matches!(self, Dialog::Signature(f) if f.insert)
     }
 
     /// The add-account dialog with the address filled in (servers guessed from it).
@@ -336,11 +423,11 @@ impl Dialog {
     }
 
     pub fn move_to() -> Dialog {
-        Dialog::MoveTo { filter: String::new(), copy: false }
+        Dialog::MoveTo { filter: String::new(), copy: false, chosen: None }
     }
 
     pub fn copy_to() -> Dialog {
-        Dialog::MoveTo { filter: String::new(), copy: true }
+        Dialog::MoveTo { filter: String::new(), copy: true, chosen: None }
     }
 
     /// A new event (at a time, or the next hour).
@@ -365,6 +452,30 @@ impl Dialog {
         Dialog::Event(Box::new(f))
     }
 
+    /// An event from a message, inviting no one (issue #297: Reply with meeting invites the people
+    /// on it): its subject the event's, its text the notes, as Outlook's message made into an
+    /// appointment.
+    pub fn event_from(s: &Session, p: &mailcraft_engine::mime::Parsed) -> Dialog {
+        let mut f = crate::pim_dialogs::EventForm::new(s, None);
+        f.summary = p.subject.clone();
+        f.description = p.text.chars().take(4000).collect();
+        Dialog::Event(Box::new(f))
+    }
+
+    /// A task from a message (issue #297): its subject the task's title, its text the notes, due
+    /// on the day its follow-up flag is due, when it has one.
+    pub fn task_from(s: &Session, p: &mailcraft_engine::mime::Parsed, m: Option<&mailcraft_engine::model::Summary>) -> Dialog {
+        let due = m.and_then(|m| s.follow_up_due(m)).map(|day| day.saturating_mul(86_400));
+        let mut d = Dialog::new_task(s, due);
+        if let Dialog::Task(f) = &mut d {
+            f.title = p.subject.clone();
+            f.notes = p.text.chars().take(4000).collect();
+            // Linked to the message (issue #325), where the task list keeps the link.
+            f.message = m.map(|m| m.message_id.clone()).unwrap_or_default();
+        }
+        d
+    }
+
     /// A folder's Properties, from what this computer keeps of it.
     pub fn folder_properties(s: &Session, f: &mailcraft_engine::model::Folder) -> Dialog {
         let kept = s.store.as_ref().and_then(|st| st.load_folder(&f.account, &f.path).ok()).unwrap_or_default();
@@ -384,12 +495,30 @@ impl Dialog {
             total,
             unread,
             size: kept.messages.iter().map(|m| u64::from(m.size)).sum(),
+            archive: FolderArchiveForm::new(s, &f.account, &f.path, &s.prefs.auto_archive.rule.path).map(Box::new),
         }
     }
 
-    /// An event, opened at one of its occurrences.
+    /// An event, opened at one of its occurrences: a series as a whole.
     pub fn open_event(s: &Session, uid: &str, occurrence: i64) -> Option<Dialog> {
         crate::pim_dialogs::EventForm::open(s, uid, occurrence).map(|f| Dialog::Event(Box::new(f)))
+    }
+
+    /// An event's occurrence clicked or opened in the calendar: one that repeats asks whether
+    /// that occurrence alone is opened or the series (issue #241); another opens.
+    pub fn open_item(s: &Session, uid: &str, occurrence: i64) -> Option<Dialog> {
+        let (_, stored) = s.find_event(uid)?;
+        let e = &stored.event;
+        if e.rrule.is_some() || !e.rdates.is_empty() {
+            let summary = s.occurrence_event(uid, occurrence).map_or_else(|| e.summary.clone(), |o| o.summary);
+            return Some(Dialog::OpenRecurring { uid: uid.to_string(), occurrence, summary });
+        }
+        Dialog::open_event(s, uid, occurrence)
+    }
+
+    /// One occurrence of a repeating event, opened on its own (issue #241).
+    pub fn open_occurrence(s: &Session, uid: &str, occurrence: i64) -> Option<Dialog> {
+        crate::pim_dialogs::EventForm::open_occurrence(s, uid, occurrence).map(|f| Dialog::Event(Box::new(f)))
     }
 
     /// The signature editor for the first account (`--cmd ui.signature`).
@@ -406,6 +535,11 @@ impl Dialog {
     /// A task, to edit.
     pub fn open_task(s: &Session, uid: &str) -> Option<Dialog> {
         crate::pim_dialogs::TaskForm::open(s, uid).map(|f| Dialog::Task(Box::new(f)))
+    }
+
+    /// Everything with the person at `email` (issue #178).
+    pub fn person(s: &mut Session, email: &str) -> Dialog {
+        Dialog::Person(Box::new(PersonForm::new(s, email)))
     }
 
     pub fn new_contact() -> Dialog {
@@ -448,19 +582,34 @@ impl Dialog {
     }
 
     /// Automatic replies; `exchange`: the server keeps a reply for outside the organisation too.
-    pub fn vacation(account: &str, v: &mailcraft_engine::model::job::Vacation, exchange: bool) -> Dialog {
+    /// Their moments are shown as days and times on `clock` (issue #330).
+    pub fn vacation(
+        account: &str,
+        v: &mailcraft_engine::model::job::Vacation,
+        exchange: bool,
+        clock: &mailcraft_engine::model::dates::Clock,
+    ) -> Dialog {
+        let (from, from_time) = mailbox::shown_end(v.starts.as_deref(), v.from.as_deref(), false, clock);
+        let (until, until_time) = mailbox::shown_end(v.ends.as_deref(), v.until.as_deref(), true, clock);
         Dialog::Vacation(Box::new(VacationForm {
             account: account.to_string(),
             enabled: v.enabled,
             subject: v.subject.clone(),
             text: v.text.clone(),
-            dated: v.from.is_some() || v.until.is_some(),
-            from: v.from.clone().unwrap_or_default(),
-            until: v.until.clone().unwrap_or_default(),
+            dated: !from.is_empty() || !until.is_empty(),
+            from,
+            from_time,
+            until,
+            until_time,
             exchange,
             split: v.external.is_some(),
             external: v.external.clone().unwrap_or_default(),
             outside: Outside::from_code(&v.outside),
+            sent_by: v.sent_by.clone(),
+            instead: v.instead.clone(),
+            also: v.also.clone(),
+            formatted: v.formatted,
+            sieve: false,
             error: None,
         }))
     }
@@ -483,7 +632,8 @@ impl Dialog {
             Dialog::FolderName { error, .. }
             | Dialog::MoveFolder { error, .. }
             | Dialog::DeleteFolder { error, .. }
-            | Dialog::NewCategory { error, .. } => *error = Some(e),
+            | Dialog::NewCategory { error, .. }
+            | Dialog::NewTaskList { error, .. } => *error = Some(e),
             Dialog::EditRule(f) => f.error = Some(e),
             Dialog::SearchFolder(f) => f.error = Some(e),
             Dialog::QuickStep(f) => f.error = Some(e),
@@ -492,18 +642,23 @@ impl Dialog {
             Dialog::Task(f) => f.error = Some(e),
             Dialog::Contact(f) => f.error = Some(e),
             Dialog::Vacation(f) => f.error = Some(e),
+            Dialog::Archive(f) => f.error = Some(e),
+            Dialog::AutoArchive(f) => f.error = Some(e),
             Dialog::Dav(f) => f.error = Some(e),
             Dialog::Address(f) => f.error = Some(e),
-            Dialog::OpenSharedCalendar { error, .. } | Dialog::SubscribeCalendar { error, .. } | Dialog::AddSharedMailbox { error, .. } => {
-                *error = Some(e)
-            }
+            Dialog::SelectNames(f) if f.purpose != NamesFor::Message => f.error = Some(e),
+            Dialog::OpenSharedCalendar { error, .. }
+            | Dialog::SubscribeCalendar { error, .. }
+            | Dialog::AddRoom { error, .. }
+            | Dialog::AddSharedMailbox { error, .. } => *error = Some(e),
             _ => return false,
         }
         true
     }
 
-    /// A new rule for mail like this (from its sender, into Archive).
-    pub fn rule_from(sender: &str) -> Dialog {
+    /// A new rule for mail like this (from its sender, into Archive), for `account`'s mail (the
+    /// message's; `None`: every account's).
+    pub fn rule_from(sender: &str, account: Option<&str>) -> Dialog {
         Dialog::EditRule(Box::new(RuleForm {
             index: None,
             name: tf!("Mail from {sender}", sender = sender),
@@ -512,10 +667,13 @@ impl Dialog {
             action: RuleDo::Archive,
             target: String::new(),
             account: None,
+            scope: account.map(str::to_string),
             stop: false,
             run_now: true,
+            sent: false,
             error: None,
             original: None,
+            server: None,
         }))
     }
 
@@ -551,7 +709,7 @@ impl Dialog {
         }
         let title = if get("kind") == "message" && !get("subject").is_empty() { get("subject") } else { get("name") };
         let warning = v.get("warning").and_then(|w| serde_json::from_value(w.clone()).ok());
-        Dialog::Preview { title, header, text, warning }
+        Dialog::Preview { title, header, text, warning, open: None }
     }
 
     pub fn new_folder(account: &str, parent: Option<&str>) -> Dialog {
@@ -563,98 +721,20 @@ impl Dialog {
     }
 
     pub fn move_folder(f: &Folder) -> Dialog {
-        Dialog::MoveFolder { account: f.account.clone(), folder: f.path.clone(), filter: String::new(), error: None }
+        Dialog::MoveFolder { account: f.account.clone(), folder: f.path.clone(), filter: String::new(), chosen: None, error: None }
     }
 
-    /// Delete a folder: into Deleted Items, or for good when it's already there.
-    pub fn delete_folder(s: &Session, f: &Folder) -> Dialog {
-        let trash = s.account(&f.account).and_then(|a| a.folder(mailcraft_engine::model::FolderRole::Trash)).map(|t| t.path.clone());
-        let permanent = trash.is_none_or(|t| mailcraft_engine::model::is_within(&f.path, &t, f.delimiter));
-        Dialog::DeleteFolder { account: f.account.clone(), folder: f.path.clone(), name: f.display_name(), permanent, error: None }
+    /// Delete a folder for good, asked first ([`folder_goes_for_good`]).
+    pub fn delete_folder(f: &Folder) -> Dialog {
+        Dialog::DeleteFolder { account: f.account.clone(), folder: f.path.clone(), name: f.display_name(), error: None }
     }
 }
 
-fn title(ui: &mut Ui, t: &Tokens, s: &str) {
-    let r = ui.label(RichText::new(tl!(s)).font(theme::bold(18.0)).color(t.text));
-    // What the dialog is called, to a screen reader ([`show`] names the dialog after it).
-    ui.ctx().data_mut(|d| d.insert_temp(title_id(), Some(r.id)));
-    ui.add_space(6.0);
-}
-
-fn title_id() -> egui::Id {
-    egui::Id::unique("dialog-title")
-}
-
-/// A dialog's bottom row, right-aligned and one row tall: a layout given all the room left made
-/// every dialog as tall as the last one shown, with its buttons floating halfway down.
-fn button_row<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
-    ui.allocate_ui_with_layout(vec2(ui.available_width(), 30.0), egui::Layout::right_to_left(egui::Align::Center), add).inner
-}
-
-/// A Close button on its own row; whether the dialog stays open.
-fn close_row(ui: &mut Ui) -> bool {
-    button_row(ui, |ui| !ui.button(tl!("Close")).clicked())
-}
-
-fn buttons(ui: &mut Ui, t: &Tokens, ok: &str, ok_enabled: bool) -> (bool, bool) {
-    let mut res = (false, false);
-    ui.add_space(10.0);
-    button_row(ui, |ui| {
-        if widgets::primary_button(ui, ok, t, ok_enabled).clicked() {
-            res.0 = true;
-        }
-        if ui.button(tl!("Cancel")).clicked() {
-            res.1 = true;
-        }
-    });
-    res
-}
-
-/// Show the dialog; returns whether it stays open. `pics` draws a picture it previews.
-pub(crate) fn show(
-    ctx: &egui::Context,
-    d: &mut Dialog,
-    s: &Session,
-    pics: &mut crate::reading::Pictures,
-    t: &Tokens,
-    acts: &mut Vec<Action>,
-) -> bool {
-    let frame = dialog_frame(t);
-    // Each kind of dialog keeps its own size: one id for all let a small one open at the size
-    // of the last big one.
-    // Never taller than the window (issue #1: an invitation's notes put the dialog's title and
-    // buttons off a 2160-pixel screen): what doesn't fit scrolls.
-    let max = (ctx.content_rect().height() - 48.0).max(200.0);
-    // A screen reader hears the dialog's title as it opens; a question that must be answered
-    // (delete for good? save before closing?) is an alert, as wordcraft's save prompt is.
-    let id = egui::Id::unique(("dialog", std::mem::discriminant(d)));
-    let role = if d.is_alert() { egui::accesskit::Role::AlertDialog } else { egui::accesskit::Role::Dialog };
-    let modal = egui::Modal::new(id).frame(frame).show(ctx, |ui| {
-        ui.scope_builder(egui::UiBuilder::new().accessibility_role(role), |ui| {
-            // As tall as it needs, up to the window: only then does it scroll.
-            let keep = egui::ScrollArea::vertical()
-                .id_salt("dialog-body")
-                .max_height(max)
-                .min_scrolled_height(max)
-                .show(ui, |ui| body(ui, d, s, pics, t, acts))
-                .inner;
-            (keep, ui.unique_id())
-        })
-        .inner
-    });
-    // Named by its title.
-    let (keep, node_id) = modal.inner;
-    let named = ctx.data_mut(|data| data.remove_temp::<Option<egui::Id>>(title_id()).flatten());
-    ctx.accesskit_node_builder(node_id, |node| {
-        node.set_modal();
-        if let Some(title) = named {
-            node.push_labelled_by(title.accesskit_id());
-        }
-    });
-    // The part of a compaction that has a data file to itself can't be stopped, and nothing of
-    // its account can be done meanwhile: Escape or a click beside it doesn't put it away.
-    let stays = matches!(d, Dialog::Compacting { account, .. } if s.compaction.exclusive(account));
-    keep && (stays || !modal.should_close())
+/// Whether deleting `f` deletes it for good (it's in Deleted Items, or its account has none),
+/// which is asked first; else it goes to Deleted Items, with Undo.
+pub(crate) fn folder_goes_for_good(s: &Session, f: &Folder) -> bool {
+    let trash = s.account(&f.account).and_then(|a| a.folder(mailcraft_engine::model::FolderRole::Trash)).map(|t| t.path.clone());
+    trash.is_none_or(|t| mailcraft_engine::model::is_within(&f.path, &t, f.delimiter))
 }
 
 fn body(ui: &mut Ui, d: &mut Dialog, s: &Session, pics: &mut crate::reading::Pictures, t: &Tokens, acts: &mut Vec<Action>) -> bool {
@@ -680,6 +760,7 @@ fn body(ui: &mut Ui, d: &mut Dialog, s: &Session, pics: &mut crate::reading::Pic
         Dialog::Dav(f) => dav::draw(ui, f, t, acts),
         Dialog::Address(f) => addresses::draw(ui, f, s, t, acts),
         Dialog::Backup(..) | Dialog::Restore(..) => backup::draw(ui, d, t, acts),
+        Dialog::Archive(..) | Dialog::AutoArchive(..) | Dialog::AutoArchiveDue => archiving::draw(ui, d, s, t, acts),
         Dialog::ConfirmDelete { .. }
         | Dialog::MoveTo { .. }
         | Dialog::FolderName { .. }
@@ -690,6 +771,7 @@ fn body(ui: &mut Ui, d: &mut Dialog, s: &Session, pics: &mut crate::reading::Pic
         Dialog::NewCategory { .. } | Dialog::Categories => categories::draw(ui, d, s, t, acts),
         Dialog::Rules | Dialog::EditRule(..) | Dialog::SearchFolder(..) | Dialog::QuickStep(..) => organize::draw(ui, d, s, t, acts),
         Dialog::SelectNames(..)
+        | Dialog::CheckNames(..)
         | Dialog::SaveChanges
         | Dialog::EmptySubject
         | Dialog::CtrlEnter { .. }
@@ -700,16 +782,21 @@ fn body(ui: &mut Ui, d: &mut Dialog, s: &Session, pics: &mut crate::reading::Pic
         | Dialog::Preview { .. }
         | Dialog::OpenSharedCalendar { .. }
         | Dialog::SubscribeCalendar { .. }
+        | Dialog::AddRoom { .. }
         | Dialog::Certificate { .. }
         | Dialog::PgpKey { .. }
         | Dialog::SmartCard { .. }
         | Dialog::Event(..)
         | Dialog::Task(..)
+        | Dialog::NewTaskList { .. }
+        | Dialog::FollowUp(..)
+        | Dialog::Snooze(..)
+        | Dialog::Propose(..)
+        | Dialog::PassMeeting(..)
+        | Dialog::CancelMeeting(..)
+        | Dialog::OpenRecurring { .. }
+        | Dialog::WaitingInvites(..)
         | Dialog::Contact(..) => other::draw(ui, d, s, pics, t, acts),
+        Dialog::Person(f) => person::draw(ui, f, s, t, acts),
     }
-}
-
-/// How every dialog looks (the main window's, and those over a message's own window).
-pub(crate) fn dialog_frame(t: &Tokens) -> egui::Frame {
-    egui::Frame::new().fill(t.surface).corner_radius(12).inner_margin(Margin::same(22)).stroke(egui::Stroke::new(1.0, t.border))
 }

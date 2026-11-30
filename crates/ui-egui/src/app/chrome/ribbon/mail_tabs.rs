@@ -5,7 +5,7 @@ use crate::*;
 
 /// Whether a command can run now (its button is greyed out when it can't).
 fn enabled(s: &Session, id: &str) -> bool {
-    s.registry().get(id).is_some_and(|c| (c.enabled)(s).is_none())
+    s.registry().get(id).is_some_and(|c| (c.enabled)(s).is_none()) && s.command_locked(id).is_none()
 }
 
 /// Home: new items, deleting, moving, responding, tags and finding.
@@ -14,7 +14,7 @@ pub(super) fn ribbon_home(ui: &mut Ui, s: &Session, t: Tokens, acts: &mut Vec<Ac
         acts.push(Action::Run("mail.new", json!({})));
     }
     // New items of other kinds, as Outlook's New Email drop-down.
-    let r = widgets::tiny_icon_button(ui, Icon::ChevronDown, "New items", &t);
+    let r = widgets::split_arrow(ui, "New items", &t);
     egui::Popup::menu(&r).show(|ui| {
         if ui.button(tl!("Email message")).clicked() {
             acts.push(Action::Run("mail.new", json!({})));
@@ -35,7 +35,7 @@ pub(super) fn ribbon_home(ui: &mut Ui, s: &Session, t: Tokens, acts: &mut Vec<Ac
         acts.push(Action::Run("mail.delete", json!({})));
     }
     // Ignore the conversation, as Outlook's Delete drop-down.
-    let r = widgets::tiny_icon_button(ui, Icon::ChevronDown, "More delete options", &t);
+    let r = widgets::split_arrow(ui, "More delete options", &t);
     egui::Popup::menu(&r).show(|ui| {
         let ignoring = !s.selection.is_empty() && s.selected_iter().all(|m| s.is_ignored(m));
         let label = if ignoring { "Stop ignoring the conversation" } else { "Ignore the conversation" };
@@ -68,15 +68,27 @@ pub(super) fn ribbon_home(ui: &mut Ui, s: &Session, t: Tokens, acts: &mut Vec<Ac
         acts.push(Action::Run(jid, json!({})));
     }
     // The Junk drop-down: the sender's lists, as Outlook's.
-    let r = widgets::tiny_icon_button(ui, Icon::ChevronDown, "Junk options", &t);
+    let r = widgets::split_arrow(ui, "Junk options", &t);
     egui::Popup::menu(&r).show(|ui| junk_menu(ui, s, acts));
     widgets::group(ui, &t, "Delete", false);
     if widgets::tool_button(ui, Icon::Move, "Move to", &t, enabled(s, "mail.move")).on_hover_text(tl!("Move to a folder (Ctrl+Shift+V)")).clicked() {
         acts.push(Action::Dialog(Dialog::move_to()));
     }
     // Quick Steps: each done to the selection in one click (Ctrl+Shift+1…9).
-    let r = widgets::tool_button(ui, Icon::Steps, "Quick steps", &t, true);
+    let r = widgets::menu_tool_button(ui, Icon::Steps, "Quick steps", &t, true);
     egui::Popup::menu(&r).show(|ui| quick_steps_menu(ui, s, acts));
+    // Rules (issue #243: Home had no way to them): one made from the message, or all of them.
+    let r = widgets::menu_tool_button(ui, Icon::Rules, "Rules", &t, true);
+    egui::Popup::menu(&r).show(|ui| {
+        let sender = s.first_selected().map(|m| m.from.email.clone()).filter(|e| !e.is_empty());
+        if ui.add_enabled(sender.is_some(), egui::Button::new(tl!("Create rule…"))).clicked() {
+            let account = s.first_selected().map(|m| m.key.account.as_str());
+            acts.push(Action::Dialog(Dialog::rule_from(sender.as_deref().unwrap_or_default(), account)));
+        }
+        if ui.button(tl!("Manage rules")).clicked() {
+            acts.push(Action::Dialog(Dialog::Rules));
+        }
+    });
     widgets::group(ui, &t, "Move", false);
     for (id, icon, label, tip) in [
         ("mail.reply", Icon::Reply, "Reply", "Reply (Ctrl+R)"),
@@ -94,24 +106,39 @@ pub(super) fn ribbon_home(ui: &mut Ui, s: &Session, t: Tokens, acts: &mut Vec<Ac
     if widgets::tool_button(ui, ricon, rlabel, &t, enabled(s, "mail.toggleRead")).on_hover_text(tl!("Read / Unread (Ctrl+Q / Ctrl+U)")).clicked() {
         acts.push(Action::Run("mail.toggleRead", json!({})));
     }
+    // Mark All as Read for the folder on view (issue #197), as Outlook's Folder tab has it.
+    let r = widgets::split_arrow(ui, "More ways to mark mail read", &t);
+    egui::Popup::menu(&r).show(|ui| {
+        let all = match &s.view {
+            mailcraft_engine::View::Folder { account, folder } => {
+                let name = s.folder(account, folder).map_or_else(|| folder.clone(), crate::i18n::folder);
+                tf!("Mark all in {folder} as read", folder = name)
+            }
+            _ => tl!("Mark all shown as read").to_string(),
+        };
+        if ui.add_enabled(enabled(s, "mail.markAllRead"), egui::Button::new(all)).clicked() {
+            acts.push(Action::Run("mail.markAllRead", json!({})));
+            ui.close();
+        }
+    });
     if widgets::tool_button(ui, Icon::Flag, "Flag", &t, enabled(s, "mail.flag")).on_hover_text(tl!("Flag / Unflag (Insert)")).clicked() {
         acts.push(Action::Run("mail.flag", json!({})));
     }
     // Follow Up: when it's due, as Outlook's flag drop-down.
-    let r = widgets::tiny_icon_button(ui, Icon::ChevronDown, "Follow up", &t);
+    let r = widgets::split_arrow(ui, "Follow up", &t);
     egui::Popup::menu(&r).show(|ui| organize::follow_up_menu(ui, s, &t, acts));
     let sel = !s.selection.is_empty();
-    let r = widgets::tool_button(ui, Icon::Tag, "Categorize", &t, sel);
+    let r = widgets::menu_tool_button(ui, Icon::Tag, "Categorize", &t, sel);
     egui::Popup::menu(&r).show(|ui| organize::categorize_menu(ui, s, &t, acts));
     let pinned = first.is_some_and(|m| m.flags.pinned());
     if widgets::tool_button(ui, Icon::Pin, if pinned { "Unpin" } else { "Pin" }, &t, sel).clicked() {
         acts.push(Action::Run("mail.pin", json!({"on": !pinned})));
     }
-    let r = widgets::tool_button(ui, Icon::Clock, "Snooze", &t, sel);
+    let r = widgets::menu_tool_button(ui, Icon::Clock, "Snooze", &t, sel);
     egui::Popup::menu(&r).show(|ui| organize::snooze_menu(ui, s, &t, acts));
     widgets::group(ui, &t, "Tags", false);
     // Show only some mail, as Outlook's Filter Email.
-    let r = widgets::tool_button(ui, Icon::Funnel, "Filter", &t, true);
+    let r = widgets::menu_tool_button(ui, Icon::Funnel, "Filter", &t, true);
     egui::Popup::menu(&r).show(|ui| {
         for f in mailcraft_engine::ListFilter::EVERY {
             if ui.selectable_label(s.filter == f, tl!(f.label())).clicked() {
@@ -123,9 +150,9 @@ pub(super) fn ribbon_home(ui: &mut Ui, s: &Session, t: Tokens, acts: &mut Vec<Ac
     widgets::group(ui, &t, "Find", true);
 }
 
-/// Send / Receive: every folder, this one, the Outbox, and working offline (`has_files`: not
-/// in the browser).
-pub(super) fn ribbon_send_receive(ui: &mut Ui, s: &Session, t: Tokens, has_files: bool, acts: &mut Vec<Action>) {
+/// Send / Receive: every folder, this one, the Outbox, its progress (`progress`: its window
+/// open) and stopping it, and working offline (`has_files`: not in the browser).
+pub(super) fn ribbon_send_receive(ui: &mut Ui, s: &Session, t: Tokens, has_files: bool, progress: &mut bool, acts: &mut Vec<Action>) {
     if widgets::tool_button(ui, Icon::Sync, "Send / Receive all folders", &t, enabled(s, "mail.sync")).on_hover_text("F9").clicked() {
         acts.push(Action::Run("mail.sync", json!({})));
     }
@@ -137,6 +164,16 @@ pub(super) fn ribbon_send_receive(ui: &mut Ui, s: &Session, t: Tokens, has_files
         .clicked()
     {
         acts.push(Action::Run("outbox.send", json!({})));
+    }
+    if widgets::tool_button(ui, Icon::ListBullet, "Show progress", &t, true)
+        .on_hover_text(tl!("How each account's sending and receiving goes"))
+        .clicked()
+    {
+        *progress = true;
+    }
+    let going = s.send_receive.open().next().is_some();
+    if widgets::tool_button(ui, Icon::Close, "Cancel all", &t, going).on_hover_text(tl!("Stop sending and receiving")).clicked() {
+        acts.push(Action::Run("mail.cancelSync", json!({})));
     }
     widgets::group(ui, &t, "Send & Receive", !has_files);
     // Working offline: no connections; mail you send waits in the Outbox.
@@ -165,7 +202,7 @@ pub(super) fn ribbon_search(ui: &mut Ui, s: &Session, ust: &mut UiState, t: Toke
     }
     widgets::group(ui, &t, "Scope", false);
     // Terms to type a name after: put in the box, ready for it.
-    for (icon, label, term) in [(Icon::Person, "From", "from:"), (Icon::Send, "Sent To", "to:"), (Icon::Read, "Subject", "subject:")] {
+    for (icon, label, term) in [(Icon::Person, "From", "from:"), (Icon::Send, "Sent to", "to:"), (Icon::Read, "Subject", "subject:")] {
         if widgets::tool_button(ui, icon, label, &t, true).clicked() {
             let text = &mut ust.search_text;
             if !text.is_empty() && !text.ends_with(' ') {
@@ -179,7 +216,7 @@ pub(super) fn ribbon_search(ui: &mut Ui, s: &Session, ust: &mut UiState, t: Toke
     // Terms that narrow at once: on, or off again.
     let words: Vec<&str> = query.split_whitespace().collect();
     for (icon, label, term) in [
-        (Icon::Attach, "Has Attachments", "has:attachment"),
+        (Icon::Attach, "Has attachments", "has:attachment"),
         (Icon::Unread, "Unread", "is:unread"),
         (Icon::Tag, "Categorized", "is:categorized"),
         (Icon::Flag, "Flagged", "is:flagged"),
@@ -204,7 +241,7 @@ pub(super) fn ribbon_search(ui: &mut Ui, s: &Session, ust: &mut UiState, t: Toke
         }
     }
     widgets::group(ui, &t, "Refine", false);
-    if widgets::tool_button(ui, Icon::Close, "Close Search", &t, true).clicked() {
+    if widgets::tool_button(ui, Icon::Close, "Close search", &t, true).clicked() {
         acts.push(Action::Run("search.clear", json!({})));
         ust.search_text.clear();
         ust.tab = RibbonTab::Home;
@@ -218,7 +255,7 @@ pub(super) fn ribbon_view(ui: &mut Ui, s: &Session, t: Tokens, dark: Option<bool
     // Buttons as Home's are, so the row folds as Home's does in a narrow
     // window (labels go from the end) instead of scrolling: the reading pane's
     // place and the theme in a menu each, the rest turned on or off.
-    let r = widgets::tool_button(ui, Icon::Layout, "Reading pane", &t, true);
+    let r = widgets::menu_tool_button(ui, Icon::Layout, "Reading pane", &t, true);
     egui::Popup::menu(&r).show(|ui| {
         for (v, label, code) in [(ReadingPane::Right, "Right", "right"), (ReadingPane::Bottom, "Bottom", "bottom"), (ReadingPane::Off, "Off", "off")]
         {
@@ -246,7 +283,7 @@ pub(super) fn ribbon_view(ui: &mut Ui, s: &Session, t: Tokens, dark: Option<bool
     }
     // The To-Do Bar beside the mail: its parts, each on or off, as Outlook's menu.
     let bar = s.prefs.todo_bar;
-    let r = widgets::tool_button(ui, Icon::Task, "To-Do Bar", &t, true)
+    let r = widgets::menu_tool_button(ui, Icon::Task, "To-Do Bar", &t, true)
         .on_hover_text(tl!("Show the calendar, what's coming up and your tasks beside the mail"));
     egui::Popup::menu(&r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         for (on, label, part) in
@@ -263,9 +300,23 @@ pub(super) fn ribbon_view(ui: &mut Ui, s: &Session, t: Tokens, dark: Option<bool
             ui.close();
         }
     });
+    // The folder pane's text size, row height and indent (issue #184).
+    let r = widgets::menu_tool_button(ui, Icon::Compact, "Folder density", &t, true).on_hover_text(tl!("How tightly the folder pane's folders sit"));
+    egui::Popup::menu(&r).show(|ui| {
+        for (d, label) in [
+            (mailcraft_engine::FolderDensity::Spacious, "Spacious"),
+            (mailcraft_engine::FolderDensity::Medium, "Medium"),
+            (mailcraft_engine::FolderDensity::Compact, "Compact"),
+        ] {
+            if ui.selectable_label(s.prefs.folder_density == d, tl!(label)).clicked() {
+                acts.push(Action::Run("view.folderDensity", json!({"value": d.code()})));
+                ui.close();
+            }
+        }
+    });
     widgets::group(ui, &t, "Layout", false);
     let arrange = tf!("Arrange by: {field}", field = tl!(s.prefs.arrange.label()));
-    let r = widgets::tool_button(ui, Icon::ListBullet, widgets::Label::shown("Arrange by", &arrange), &t, true);
+    let r = widgets::menu_tool_button(ui, Icon::Sort, widgets::Label::shown("Arrange by", &arrange), &t, true);
     egui::Popup::menu(&r).show(|ui| list::arrange_menu(ui, s, acts));
     if widgets::tool_toggle(ui, Icon::Sort, "Reverse sort", &t, s.prefs.reverse_sort).clicked() {
         acts.push(Action::Run("view.reverseSort", json!({})));
@@ -286,7 +337,7 @@ pub(super) fn ribbon_view(ui: &mut Ui, s: &Session, t: Tokens, dark: Option<bool
     }
     widgets::group(ui, &t, "Message", false);
     let theme_icon = if dark == Some(true) { Icon::Moon } else { Icon::Sun };
-    let r = widgets::tool_button(ui, theme_icon, "Theme", &t, true);
+    let r = widgets::menu_tool_button(ui, theme_icon, "Theme", &t, true);
     egui::Popup::menu(&r).show(|ui| {
         for (v, label) in [(None, "System"), (Some(false), "Light"), (Some(true), "Dark")] {
             if ui.selectable_label(dark == v, tl!(label)).clicked() {

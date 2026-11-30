@@ -34,6 +34,12 @@ pub struct DragKeys;
 
 const HEADER_H: f32 = 30.0;
 
+/// A date heading's height: a row's in the single-line list (30 against its rows' 28, the list's
+/// lines fell out of step under each heading).
+fn header_height(s: &Session) -> f32 {
+    if s.prefs.single_line { row_height(s) } else { HEADER_H }
+}
+
 fn row_height(s: &Session) -> f32 {
     // One line a message, whatever else is set: no avatar, no second line, no preview.
     if s.prefs.single_line {
@@ -64,8 +70,10 @@ fn list_head(s: &Session, t: &theme::Tokens, ui: &mut Ui, acts: &mut Vec<Action>
         search_status(s, t, ui);
         return;
     }
+    // Cut short where it's too long, the whole of it on hover (issue #200): a search's heading
+    // holds its query, and a long one widened the list as far as it goes, then ran past it.
     ui.horizontal(|ui| {
-        ui.label(RichText::new(crate::view_title(s)).font(theme::bold(18.0)).color(t.text));
+        ui.add(egui::Label::new(RichText::new(crate::view_title(s)).font(theme::semibold(crate::sizes::SUBTITLE)).color(t.text)).truncate());
     });
     ui.add_space(4.0);
     if s.focus_split() {
@@ -75,9 +83,12 @@ fn list_head(s: &Session, t: &theme::Tokens, ui: &mut Ui, acts: &mut Vec<Action>
     ui.horizontal(|ui| {
         // How the list is arranged, kept at the right (as Outlook's "By Date" above its list):
         // the tabs wrap in what's left, so long words (Dutch, German…) never run into it.
-        let arrange = tf!("By {field} ⏷", field = tl!(s.prefs.arrange.label()));
+        let arrange = tf!("By {field}", field = tl!(s.prefs.arrange.label()));
         let right = if s.search.is_none() {
-            ui.painter().layout_no_wrap(arrange.clone(), egui::TextStyle::Small.resolve(ui.style()), t.dim).size().x + 54.0
+            ui.painter().layout_no_wrap(arrange.clone(), theme::regular(crate::sizes::CAPTION), t.dim).size().x
+                + 26.0
+                + 32.0
+                + 2.0 * ui.spacing().item_spacing.x
         } else {
             0.0
         };
@@ -86,16 +97,12 @@ fn list_head(s: &Session, t: &theme::Tokens, ui: &mut Ui, acts: &mut Vec<Action>
         // stay on one line: those that don't fit go into a "⋯" menu after the rest (the chosen
         // one always shows), so the head keeps its height however narrow the pane.
         let shown: Vec<ListFilter> = ListFilter::ALL.into_iter().chain((!ListFilter::ALL.contains(&s.filter)).then_some(s.filter)).collect();
-        let font = |on: bool| if on { theme::bold(12.5) } else { theme::regular(12.5) };
+        let font = |on: bool| if on { theme::semibold(crate::sizes::CAPTION) } else { theme::regular(crate::sizes::CAPTION) };
         let pad = ui.spacing().button_padding.x * 2.0;
         let gap = ui.spacing().item_spacing.x;
         let width = |f: ListFilter| ui.painter().layout_no_wrap(tl!(f.label()).to_string(), font(s.filter == f), t.dim).size().x + pad;
-        let scope = s.search.as_ref().filter(|_| s.open_search_folder_name().is_none());
-        let scope_w = scope.map_or(0.0, |(_, current)| {
-            let label = format!("{} ▾", crate::scope_label(*current));
-            ui.painter().layout_no_wrap(label, egui::TextStyle::Small.resolve(ui.style()), t.dim).size().x + pad + 8.0 + gap
-        });
-        let (kept, hidden) = fit_tabs(&shown, s.filter, width, left_w - scope_w, gap);
+        // (Where a search looks is the search box's: here too, it was said twice.)
+        let (kept, hidden) = fit_tabs(&shown, s.filter, width, left_w, gap);
         ui.allocate_ui_with_layout(vec2(left_w, 22.0), crate::bidi::row_from_start(egui::Align::Center), |ui| {
             for f in kept {
                 let on = s.filter == f;
@@ -122,32 +129,14 @@ fn list_head(s: &Session, t: &theme::Tokens, ui: &mut Ui, acts: &mut Vec<Action>
                     }
                 });
             }
-            // A Search Folder always looks everywhere: no scope to pick.
-            if let Some((q, current)) = scope {
-                ui.add_space(8.0);
-                ui.menu_button(RichText::new(format!("{} ▾", crate::scope_label(*current))).small(), |ui| {
-                    for scope in SearchScope::ALL {
-                        if ui.selectable_label(scope == *current, crate::scope_label(scope)).clicked() {
-                            acts.push(Action::Run("search.run", json!({"query": q, "scope": scope.code()})));
-                            ui.close();
-                        }
-                    }
-                })
-                .response
-                .on_hover_text(tl!("Look in"));
-            }
         });
         if s.search.is_none() {
             ui.with_layout(crate::bidi::row_from_end(egui::Align::Center), |ui| {
-                let rev = s.prefs.reverse_sort;
-                if ui
-                    .add(egui::Button::new(RichText::new(if rev { "↓" } else { "↑" }).color(t.dim)).frame_when_inactive(false))
-                    .on_hover_text(tl!("Reverse sort"))
-                    .clicked()
-                {
+                // The sort's way as the app's own icon (a bare "↑" before).
+                if widgets::icon_action(ui, Icon::Sort, "Reverse sort", t).clicked() {
                     acts.push(Action::Run("view.reverseSort", json!({})));
                 }
-                let r = ui.add(egui::Button::new(RichText::new(arrange).color(t.dim).small()).frame_when_inactive(false));
+                let r = widgets::dropdown_label(ui, &arrange, t);
                 egui::Popup::menu(&r).show(|ui| arrange_menu(ui, s, acts));
             });
         }
@@ -161,7 +150,8 @@ fn focus_tabs(s: &Session, t: &theme::Tokens, ui: &mut Ui, size: f32, others: [b
     for other in others {
         let label = if other { "Other" } else { "Focused" };
         let on = s.focus_other == other;
-        let text = RichText::new(tl!(label)).color(if on { t.text } else { t.dim }).font(if on { theme::bold(size) } else { theme::regular(size) });
+        let text =
+            RichText::new(tl!(label)).color(if on { t.text } else { t.dim }).font(if on { theme::semibold(size) } else { theme::regular(size) });
         let r = ui.add(egui::Button::new(text).frame_when_inactive(false));
         if on {
             ui.painter().line_segment(
@@ -180,34 +170,16 @@ fn focus_tabs(s: &Session, t: &theme::Tokens, ui: &mut Ui, size: f32, others: [b
 fn list_head_line(s: &Session, t: &theme::Tokens, ui: &mut Ui, acts: &mut Vec<Action>) {
     ui.horizontal(|ui| {
         ui.with_layout(crate::bidi::row_from_end(egui::Align::Center), |ui| {
+            // (Where a search looks is the search box's.)
             if s.search.is_none() {
-                let rev = s.prefs.reverse_sort;
-                if ui
-                    .add(egui::Button::new(RichText::new(if rev { "↓" } else { "↑" }).color(t.dim)).frame_when_inactive(false))
-                    .on_hover_text(tl!("Reverse sort"))
-                    .clicked()
-                {
+                if widgets::icon_action(ui, Icon::Sort, "Reverse sort", t).clicked() {
                     acts.push(Action::Run("view.reverseSort", json!({})));
                 }
-                let arrange = tf!("By {field} ⏷", field = tl!(s.prefs.arrange.label()));
-                let r = ui.add(egui::Button::new(RichText::new(arrange).color(t.dim).small()).frame_when_inactive(false));
+                let arrange = tf!("By {field}", field = tl!(s.prefs.arrange.label()));
+                let r = widgets::dropdown_label(ui, &arrange, t);
                 egui::Popup::menu(&r).show(|ui| arrange_menu(ui, s, acts));
-            } else if let Some((q, current)) = s.search.as_ref().filter(|_| s.open_search_folder_name().is_none()) {
-                ui.menu_button(RichText::new(format!("{} ▾", crate::scope_label(*current))).small(), |ui| {
-                    for scope in SearchScope::ALL {
-                        if ui.selectable_label(scope == *current, crate::scope_label(scope)).clicked() {
-                            acts.push(Action::Run("search.run", json!({"query": q, "scope": scope.code()})));
-                            ui.close();
-                        }
-                    }
-                })
-                .response
-                .on_hover_text(tl!("Look in"));
             }
-            // A filter chosen stands out, as its tab's underline does.
-            let chosen = s.filter != ListFilter::All;
-            let text = RichText::new(format!("{} ⏷", tl!(s.filter.label()))).color(if chosen { t.accent } else { t.dim }).small();
-            let r = ui.add(egui::Button::new(text).frame_when_inactive(false));
+            let r = widgets::dropdown_label(ui, tl!(s.filter.label()), t);
             crate::widgets::named(ui, &r, tl!("Filter"), true, None);
             egui::Popup::menu(&r).show(|ui| {
                 for f in ListFilter::ALL.into_iter().chain((!ListFilter::ALL.contains(&s.filter)).then_some(s.filter)) {
@@ -223,7 +195,7 @@ fn list_head_line(s: &Session, t: &theme::Tokens, ui: &mut Ui, acts: &mut Vec<Ac
             }
             // The name has what's left, cut short where it's too long.
             ui.with_layout(crate::bidi::row_from_start(egui::Align::Center), |ui| {
-                ui.add(egui::Label::new(RichText::new(crate::view_title(s)).font(theme::bold(13.5)).color(t.text)).truncate());
+                ui.add(egui::Label::new(RichText::new(crate::view_title(s)).font(theme::semibold(crate::sizes::BODY)).color(t.text)).truncate());
             });
         });
     });
@@ -310,6 +282,83 @@ fn search_status(s: &Session, t: &theme::Tokens, ui: &mut Ui) {
     });
 }
 
+/// A heading of a list as drawn: its text shown, its text as the list names it (English for a
+/// fixed one), whether it's folded, how much it holds (and how much of that is unread) when
+/// that's said, and what a click on it does, said on hover (while shown, while folded).
+pub(crate) struct Heading<'a> {
+    pub(crate) shown: &'a str,
+    pub(crate) heading: &'a str,
+    pub(crate) folded: bool,
+    pub(crate) count: Option<(usize, usize)>,
+    pub(crate) tips: (&'static str, &'static str),
+}
+
+/// What a heading's click or menu asks: it folded (or shown, false), or every heading.
+pub(crate) enum Fold {
+    This(bool),
+    All(bool),
+}
+
+/// A heading of a list (a date, a sender…; the task list's, issue #325), as Outlook's groups
+/// (issue #189): an arrow at its start, down while what's under it shows; a click folds it
+/// away, the arrow then pointing along the text and the heading saying how much it hides;
+/// clicked again, it shows. Its menu folds or shows every heading. `fold` is the command each
+/// asks for.
+pub(crate) fn group_heading(t: &crate::theme::Tokens, ui: &mut Ui, r: Rect, h: Heading<'_>, fold: impl Fn(Fold) -> Action, acts: &mut Vec<Action>) {
+    let Heading { shown, heading, folded, count, tips } = h;
+    let resp = ui.interact(r, ui.scope_id().with(("list-heading", heading)), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(r, 0.0, t.hover_row);
+    }
+    let m = crate::bidi::Mirror::new(r);
+    let arrow = Rect::from_center_size(m.pos(r.left_bottom() + vec2(19.0, -14.0)), vec2(10.0, 10.0));
+    icons::paint(ui.painter(), arrow, if folded { m.closed() } else { Icon::ChevronDown }, t.dim);
+    let text = ui.painter().text(
+        m.pos(r.left_bottom() + vec2(30.0, -8.0)),
+        m.align(egui::Align2::LEFT_BOTTOM),
+        shown,
+        theme::semibold(crate::sizes::CAPTION),
+        t.dim,
+    );
+    let name = match count {
+        Some((count, unread)) => {
+            // How much it holds, in the accent when some of it is unread.
+            let at = if m.on() { text.min.x - 6.0 } else { text.max.x + 6.0 };
+            let colour = if unread > 0 { t.accent } else { t.faint };
+            ui.painter().text(
+                pos2(at, text.max.y),
+                m.align(egui::Align2::LEFT_BOTTOM),
+                format!("({count})"),
+                theme::regular(crate::sizes::CAPTION),
+                colour,
+            );
+            if folded { tf!("{heading} ({count}), folded", heading = shown, count = count) } else { format!("{shown} ({count})") }
+        }
+        None => shown.to_string(),
+    };
+    crate::widgets::named(ui, &resp, &name, true, None);
+    resp.context_menu(|ui| {
+        let (label, to) = if folded { ("Expand this group", false) } else { ("Collapse this group", true) };
+        if ui.button(tl!(label)).clicked() {
+            acts.push(fold(Fold::This(to)));
+            ui.close();
+        }
+        ui.separator();
+        if ui.button(tl!("Collapse all groups")).clicked() {
+            acts.push(fold(Fold::All(true)));
+            ui.close();
+        }
+        if ui.button(tl!("Expand all groups")).clicked() {
+            acts.push(fold(Fold::All(false)));
+            ui.close();
+        }
+    });
+    let tip = if folded { tl!(tips.1) } else { tl!(tips.0) };
+    if resp.on_hover_text(tip).clicked() {
+        acts.push(fold(Fold::This(!folded)));
+    }
+}
+
 /// The list's rows, under its head.
 fn list_body(s: &Session, st: &mut UiState, ui: &mut Ui, acts: &mut Vec<Action>) {
     let t = st.tokens;
@@ -319,14 +368,19 @@ fn list_body(s: &Session, st: &mut UiState, ui: &mut Ui, acts: &mut Vec<Action>)
     let mh = row_height(s);
     let rows = s.rows();
     // Not shown in groups: the headings take no room and aren't drawn.
-    let header_h = if s.prefs.groups { HEADER_H } else { 0.0 };
+    let header_h = if s.prefs.groups { header_height(s) } else { 0.0 };
     let key = (s.nav_structure(), mh.to_bits(), header_h.to_bits());
     if st.list_rows.as_ref().is_none_or(|c| c.key != key || c.tops.len() != rows.len()) {
         let mut tops = Vec::with_capacity(rows.len());
         let mut y = 0.0;
         for r in rows {
             tops.push(y);
-            y += if matches!(r, Row::Header(_) | Row::Group(_)) { header_h } else { mh };
+            y += match r {
+                Row::Header(_) | Row::Group(_) => header_h,
+                // A folded heading's mail (issue #189): counted on the heading, taking no room.
+                Row::Folded { .. } => 0.0,
+                Row::Message { .. } => mh,
+            };
         }
         st.list_rows = Some(ListRows { key, tops, total: y });
     }
@@ -387,6 +441,18 @@ fn list_body(s: &Session, st: &mut UiState, ui: &mut Ui, acts: &mut Vec<Action>)
         // A search over several folders, or the unified Inbox: each row says where it is.
         let several_folders =
             s.search.as_ref().is_some_and(|(_, scope)| *scope != SearchScope::Current) || matches!(s.view, mailcraft_engine::View::Unified { .. });
+        // Tab stops on one row: the list's focus, else the first message.
+        let tab_stop = s.focus.as_ref().filter(|k| s.row_index_of(k).is_some()).or_else(|| {
+            // The first message shown (the list's first may be under a folded heading).
+            rows.iter().find_map(|r| match r {
+                Row::Message { index, .. } => s.list.get(*index).map(|m| &m.key),
+                _ => None,
+            })
+        });
+        // The row with the keyboard, and whether it's still here.
+        let keyboard = st.row_keyboard.filter(|id| ui.memory(|m| m.focused()) == Some(*id));
+        st.list_stop = None;
+        let mut keyboard_drawn = false;
         let first = tops.partition_point(|&top| top + mh < viewport.min.y);
         for (i, row) in rows.iter().enumerate().skip(first) {
             let top = tops.get(i).copied().unwrap_or(0.0);
@@ -394,31 +460,60 @@ fn list_body(s: &Session, st: &mut UiState, ui: &mut Ui, acts: &mut Vec<Action>)
                 break;
             }
             match row {
-                Row::Header(_) | Row::Group(_) if !s.prefs.groups => {}
-                Row::Header(label) => {
-                    let r = Rect::from_min_size(origin + vec2(0.0, top), vec2(width, HEADER_H));
-                    let m = crate::bidi::Mirror::new(r);
-                    ui.painter().text(
-                        m.pos(r.left_bottom() + vec2(14.0, -8.0)),
-                        m.align(egui::Align2::LEFT_BOTTOM),
-                        tl!(label),
-                        theme::bold(12.5),
-                        t.dim,
-                    );
-                }
-                Row::Group(name) => {
-                    let r = Rect::from_min_size(origin + vec2(0.0, top), vec2(width, HEADER_H));
-                    let m = crate::bidi::Mirror::new(r);
-                    ui.painter().text(m.pos(r.left_bottom() + vec2(14.0, -8.0)), m.align(egui::Align2::LEFT_BOTTOM), name, theme::bold(12.5), t.dim);
+                Row::Header(_) | Row::Group(_) | Row::Folded { .. } if !s.prefs.groups => {}
+                Row::Folded { .. } => {}
+                Row::Header(_) | Row::Group(_) => {
+                    let (shown, heading) = match row {
+                        Row::Header(label) => (crate::i18n::heading(tl!(label)), label.to_string()),
+                        Row::Group(name) => (name.clone(), name.clone()),
+                        _ => continue,
+                    };
+                    let folded = match rows.get(i + 1) {
+                        Some(Row::Folded { count, unread }) => Some((*count, *unread)),
+                        _ => None,
+                    };
+                    let r = Rect::from_min_size(origin + vec2(0.0, top), vec2(width, header_h));
+                    let h = Heading {
+                        shown: &shown,
+                        heading: &heading,
+                        folded: folded.is_some(),
+                        count: folded,
+                        tips: ("Hide this group's mail", "Show this group's mail"),
+                    };
+                    let fold = |f: Fold| match f {
+                        Fold::This(to) => Action::Run("list.foldGroup", json!({"heading": heading, "folded": to})),
+                        Fold::All(true) => Action::Run("list.collapseAll", json!({})),
+                        Fold::All(false) => Action::Run("list.expandAll", json!({})),
+                    };
+                    group_heading(&t, ui, r, h, fold, acts);
                 }
                 Row::Message { index, count, unread } => {
                     let Some(m) = s.list.get(*index) else { continue };
                     let r = Rect::from_min_size(origin + vec2(0.0, top), vec2(width, mh));
                     let drafting = drafted.marks(m);
-                    let of = RowOf { m, r, count: *count, unread_in_thread: *unread, sent_view, drafting, several_folders };
-                    message_row(s, &t, ui, of, acts);
+                    let of = RowOf {
+                        m,
+                        r,
+                        count: *count,
+                        unread_in_thread: *unread,
+                        sent_view,
+                        drafting,
+                        several_folders,
+                        tab_stop: tab_stop == Some(&m.key),
+                    };
+                    let resp = message_row(s, &t, ui, of, acts);
+                    if tab_stop == Some(&m.key) {
+                        st.list_stop = Some(resp.id);
+                    }
+                    row_keyboard(s, st, ui, &m.key, &resp);
+                    keyboard_drawn |= keyboard == Some(resp.id);
                 }
             }
+        }
+        // The row with the keyboard gone (its message deleted, moved, archived): the message the
+        // list's focus went on to takes it, read as the next is in Outlook, not the window.
+        if keyboard.is_some() && !keyboard_drawn {
+            st.focus_row_at = Some(ui.input(|i| i.time));
         }
         if has_footer && total < viewport.max.y {
             let r = Rect::from_min_size(origin + vec2(0.0, total), vec2(width, FOOTER_H));
@@ -432,6 +527,32 @@ fn list_body(s: &Session, st: &mut UiState, ui: &mut Ui, acts: &mut Vec<Action>)
 
 /// The list's footer's height.
 const FOOTER_H: f32 = 76.0;
+
+/// How long after the list's focus moved by the keyboard its row may still take the keyboard
+/// (it's drawn once it's scrolled into view).
+const FOCUS_ROW_SECS: f64 = 1.0;
+
+/// The keyboard on a message row (issue #175). The row the list's focus moved to by the keyboard
+/// takes it, as a clicked row does, so a screen reader reads the message reached: the keyboard
+/// stayed on the window, and nothing was read. The row keeps its arrows, which move the list's
+/// focus (egui's own would also take the keyboard to the row below: two rows a press).
+fn row_keyboard(s: &Session, st: &mut UiState, ui: &Ui, key: &mailcraft_engine::model::MessageKey, resp: &egui::Response) {
+    let now = ui.input(|i| i.time);
+    let moved = st.focus_row_at.is_some_and(|at| now - at < FOCUS_ROW_SECS) && s.focus.as_ref() == Some(key);
+    if moved || resp.clicked() {
+        resp.request_focus();
+        // Not egui's own move for the same press as well: at the frame's end it takes the
+        // keyboard on from the row to the control below (the row keeps its arrows from the next
+        // frame on).
+        ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        st.focus_row_at = None;
+    }
+    if resp.has_focus() {
+        let arrows = egui::EventFilter { vertical_arrows: true, horizontal_arrows: true, ..Default::default() };
+        ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, arrows));
+        st.row_keyboard = Some(resp.id);
+    }
+}
 
 /// What's past the list (issue #4): a folder's older mail on its server, to show more of; a
 /// search's, to ask the servers for.
@@ -490,6 +611,14 @@ pub(crate) fn arrange_menu(ui: &mut Ui, s: &Session, acts: &mut Vec<Action>) {
     if ui.selectable_label(s.prefs.groups, tl!("Show in groups")).clicked() {
         acts.push(Action::Run("view.groups", json!({})));
         ui.close();
+    }
+    // Every heading folded away, or shown (issue #189): a folder's list in groups.
+    let foldable = s.prefs.groups && s.search.is_none();
+    for (label, cmd) in [("Collapse all groups", "list.collapseAll"), ("Expand all groups", "list.expandAll")] {
+        if ui.add_enabled(foldable, egui::Button::new(tl!(label)).frame(false)).clicked() {
+            acts.push(Action::Run(cmd, json!({})));
+            ui.close();
+        }
     }
 }
 

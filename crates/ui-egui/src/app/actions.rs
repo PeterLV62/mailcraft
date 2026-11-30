@@ -4,10 +4,14 @@
 
 mod data_files;
 mod inserting;
+mod names;
+mod printing;
 mod saving;
 mod security;
 
 use crate::*;
+
+pub use printing::PrintWhat;
 
 /// Something a pane asks for; run after drawing so panes only borrow what they read.
 pub enum Action {
@@ -28,6 +32,14 @@ pub enum Action {
     /// An action from one message's window: done to that message (several can be written at
     /// once, each in a window of its own).
     ForCompose(u64, Box<Action>),
+    /// Check Names again, a directory it waited on having answered (issue #211).
+    RecheckNames,
+    /// Check the names typed in the meeting form's guests (issue #253); `true`: again, a
+    /// directory it waited on having answered.
+    CheckGuestNames(bool),
+    /// The address book for the meeting form's guests (issue #253): the form comes back as it
+    /// closes.
+    GuestsFromBook,
     OpenAttachment(usize),
     SaveAttachment(usize),
     /// Something to tell the user, as the app's notices do (already in their language).
@@ -48,11 +60,23 @@ pub enum Action {
         index: usize,
         open: bool,
     },
+    /// Everything with the person at this address (issue #178).
+    Person(String),
+    /// Someone else looked for from that dialog, by name or address: who it finds.
+    PersonLookup(String),
     /// Search every folder for this (shown in the box, with the Search tab).
     Search(String),
     SetDark(Option<bool>),
-    /// Print the open message (as a PDF opened in the system's viewer).
+    /// MailCraft made to start as the user signs in, or not (issue #87).
+    StartAtSignIn(bool),
+    /// Print the open message: through the system's print dialog where it has one, else as a
+    /// PDF opened in the system's viewer.
     Print,
+    /// Print the open message at once on the default printer (Quick print), where the system
+    /// can; else as [`Action::Print`].
+    QuickPrint,
+    /// Print an event, a contact, a task, or what Calendar, People or Tasks list (issue #329).
+    PrintItem(PrintWhat),
     /// Save the open message as a PDF, or as its `.eml` source.
     ExportPdf,
     SaveMessage,
@@ -75,6 +99,8 @@ pub enum Action {
         mail: bool,
     },
     PickBackup,
+    /// The archive file for Clean up old items, picked (issue #179).
+    PickArchiveFile,
     Restore {
         data: std::sync::Arc<Vec<u8>>,
         password: String,
@@ -143,8 +169,12 @@ pub enum Action {
         changes: Option<mailcraft_engine::Changes>,
         take_over: bool,
     },
-    /// Show how an account's import is going, beside the status bar.
+    /// Show how an account's import is going, in the Activity panel.
     ImportDetails(String),
+    /// Open Send / Receive's progress window.
+    SendReceiveWindow,
+    /// Open the Activity panel.
+    ActivityPanel,
     /// Choose an existing data file for the account being added (its mail comes in first).
     PickAccountDataFile,
     /// An action from a message's own window, on that message (its attachments, Save As, Print).
@@ -179,6 +209,10 @@ impl MailApp {
             let (account, shown) = self.session.ask_certificate.remove(0);
             self.ui.dialog = Some(Dialog::TrustCertificate { account, shown: Box::new(shown) });
         }
+        // AutoArchive is due and asks first (issue #180), when nothing else is open.
+        if self.ui.dialog.is_none() && self.ui.backstage.is_none() && self.session.take_auto_archive_ask() {
+            self.ui.dialog = Some(Dialog::AutoArchiveDue);
+        }
         let news = self.session.take_new_mail();
         if !news.is_empty() {
             // Issue #4: the system keeps its notifications (Windows, in its history): one for an
@@ -209,7 +243,10 @@ impl MailApp {
             };
             // Only the system notification and the title's unread count announce mail. No
             // RequestUserAttention: Windows keeps that highlight on the taskbar until focus returns.
-            self.services.notify(&title, &body);
+            // Clicked, it shows the newest of them (issue #273). With the system's new mail sound
+            // unless that's turned off (issue #308).
+            let newest = news.iter().max_by_key(|m| m.date).map(|m| m.key.clone());
+            self.services.notify_about(&title, &body, newest, self.session.prefs.notify_sound);
         }
         let unread = self.session.inbox_unread();
         let view = match self.session.module {
@@ -248,8 +285,11 @@ impl MailApp {
                 }
             }
             Action::InWindow(key, inner) => {
-                // The window's message stands in as the open one while the action runs.
-                if self.session.reading.as_ref().is_some_and(|r| r.key == key) {
+                // The window's message stands in as the open one while the action runs. The
+                // main window's copy only once it's read: the window's message is opened there as
+                // its action begins, and read on another thread, and an attachment dragged out
+                // of the window was named "attachment", not found in it yet (issue #120).
+                if self.session.reading.as_ref().is_some_and(|r| r.key == key && r.parsed.is_some()) {
                     self.act(*inner);
                 } else if let Some(w) = self.session.windows.iter().find(|w| w.key == key).cloned() {
                     let main = self.session.reading.replace(w);
@@ -264,17 +304,55 @@ impl MailApp {
             Action::UpdateOnClose(install) => self.update_on_close(install),
             // Commands, and what the window does itself.
             Action::Run(id, p) => self.act_run(id, p),
+            Action::RecheckNames => self.check_names(true),
+            Action::CheckGuestNames(again) => self.check_guest_names(again),
+            Action::GuestsFromBook => self.guests_from_book(),
             Action::Submit(id, p) => self.submit(id, p),
             Action::Open(k) => self.run("list.open", json!({"key": k.to_id()})),
-            Action::Dialog(d) => self.ui.dialog = Some(d),
+            Action::Dialog(mut d) => {
+                // A folder's own AutoArchive file, when none is named yet: the one suggested
+                // beside the data files, as AutoArchive's settings suggest it (an empty box kept
+                // Save off, with nothing saying why).
+                if let (Dialog::FolderProperties { archive: Some(a), .. }, Some((dir, _))) = (&mut d, &self.ui.data_folder)
+                    && a.rule.path.trim().is_empty()
+                {
+                    a.rule.path = dir.join("archive.pst").display().to_string();
+                }
+                self.ui.dialog = Some(d);
+            }
             Action::FocusSearch => self.ui.focus_search = true,
             Action::FocusMain => self.ui.focus_main = true,
             Action::Backstage(p) => self.ui.backstage = Some(backstage::Backstage::new(p)),
             Action::NewNote => self.new_note(),
             Action::Search(q) => self.search_everywhere(q),
-            Action::SetDark(d) => self.ui.dark = d,
+            // In the main window, brought forward: asked for from a message's own window too.
+            Action::Person(email) => {
+                self.ui.dialog = Some(Dialog::person(&mut self.session, &email));
+                self.ui.focus_main = true;
+            }
+            Action::PersonLookup(text) => {
+                if let Some(Dialog::Person(f)) = &mut self.ui.dialog {
+                    f.people_found =
+                        if text.trim().is_empty() { Vec::new() } else { self.session.suggest_contacts(&text, crate::dialogs::PEOPLE_OFFERED) };
+                }
+            }
+            // Not while the organisation has the theme locked (issue #245).
+            Action::SetDark(d) => {
+                if !self.session.org.theme.as_ref().is_some_and(|g| g.locked) {
+                    self.ui.dark = d;
+                }
+            }
+            // The switch then says what the system has, read back.
+            Action::StartAtSignIn(on) => match self.services.set_start_at_sign_in(on) {
+                Ok(()) => self.ui.at_sign_in = self.services.starts_at_sign_in(),
+                Err(e) => self.session.notice(tf!("Starting MailCraft at sign-in couldn't be changed: {error}", error = e), true),
+            },
             Action::ShowFormatted(key, on) => self.ui.shown_as.set(&key, on, self.session.prefs.show_html),
-            Action::SetLanguage(l) => self.ui.language = l,
+            Action::SetLanguage(l) => {
+                if !self.session.org.language.as_ref().is_some_and(|g| g.locked) {
+                    self.ui.language = l;
+                }
+            }
             Action::OpenUrl(url) => self.open_link(&url),
             Action::SignInAgain(id) => self.sign_in_again(&id),
             // Data files and the data folder (`actions/data_files.rs`).
@@ -282,7 +360,15 @@ impl MailApp {
             Action::OpenMailFile => self.open_mail_file(),
             Action::OpenDataFile => self.open_data_file(),
             Action::ImportDataFile { path, again, changes, take_over } => self.import_data_file(path, again, changes, take_over),
-            Action::ImportDetails(account) => self.ui.import_details = Some(account),
+            Action::ImportDetails(account) => {
+                self.ui.import_details = Some(account);
+                self.ui.activity.open = true;
+            }
+            Action::SendReceiveWindow => {
+                self.ui.send_receive.open = true;
+                self.ui.send_receive.by_itself = false;
+            }
+            Action::ActivityPanel => self.ui.activity.open = true,
             Action::ExportDataFile(account) => self.export_data_file(&account),
             Action::OpenFolder(path) => self.open_folder(&path),
             Action::MoveDataFolder => self.move_data_folder(),
@@ -295,6 +381,7 @@ impl MailApp {
             // The browser's picker answers later (with the file's bytes).
             Action::Backup { password, mail } => self.save_backup(&password, mail),
             Action::PickBackup => self.pick_backup(),
+            Action::PickArchiveFile => self.pick_archive_file(),
             Action::Restore { data, password } => self.restore_backup(&data, &password),
             // An account's keys (`actions/security.rs`).
             Action::ImportCertificate(account) => self.import_certificate(account),
@@ -307,7 +394,9 @@ impl MailApp {
             Action::UseSmartCard(account) => self.use_smart_card(account),
             Action::UseSystemCertificate(account) => self.use_system_certificate(account),
             // The message and its attachments to files (`actions/saving.rs`).
-            Action::Print => self.print(),
+            Action::Print => self.print(false),
+            Action::QuickPrint => self.print(true),
+            Action::PrintItem(what) => self.print_item(&what),
             Action::ExportPdf => self.save_message(true),
             Action::SaveMessage => self.save_message(false),
             Action::SaveAttachment(i) => self.save_attachment(i),
@@ -339,11 +428,24 @@ impl MailApp {
         if id == "mail.delete" && p.get("permanent").is_none() && self.ask_before_deleting() {
             return;
         }
+        if id == "list.rowAction" && p.get("permanent").is_none() && self.ask_before_row_delete(&p) {
+            return;
+        }
         match id {
             "attachment.preview" => match self.session.run(id, &p) {
-                Ok(v) => self.ui.dialog = Some(Dialog::preview(&v, &self.session.clock)),
+                Ok(v) => {
+                    let mut d = Dialog::preview(&v, &self.session.clock);
+                    // Which it is, to open from the preview.
+                    let at = p.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok());
+                    if let (Dialog::Preview { open, .. }, Some(r), Some(i)) = (&mut d, self.session.reading.as_ref(), at) {
+                        *open = Some((r.key.clone(), i));
+                    }
+                    self.ui.dialog = Some(d);
+                }
                 Err(e) => self.session.notice(e.to_string(), true),
             },
+            // Check Names: who's several people asked about, who's no one said (issue #211).
+            "compose.checkNames" => self.check_names(false),
             // A message's source in its window, brought to the front (asked for again while open).
             "message.source" => match self.session.run(id, &p) {
                 Ok(v) => self.ui.raise_source = v.get("key").and_then(Value::as_str).and_then(MessageKey::from_id),

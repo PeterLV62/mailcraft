@@ -8,6 +8,29 @@ use super::*;
 
 pub mod signature;
 
+/// How an address's servers are looked for (issue #245: an organisation can turn each way off,
+/// and name its own autoconfig file, asked first). Every way, by default.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiscoverRules {
+    /// An autoconfig file's https address, asked before anything else.
+    #[serde(default)]
+    pub autoconfig: Option<String>,
+    /// The domain's own autoconfig files.
+    pub domain: bool,
+    /// Thunderbird's provider database.
+    pub thunderbird: bool,
+    /// The domain's mail exchanger, to find its provider (and that provider's own file).
+    pub mx: bool,
+    /// DNS service records.
+    pub dns: bool,
+}
+
+impl Default for DiscoverRules {
+    fn default() -> Self {
+        DiscoverRules { autoconfig: None, domain: true, thunderbird: true, mx: true, dns: true }
+    }
+}
+
 /// How a connection to a server is secured.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -211,6 +234,15 @@ pub struct AccountConfig {
     /// limited as [`Self::trusted_certificates`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted_authorities: Vec<String>,
+    /// The person's details for their organisation's signature (issue #245): `name`, `title`,
+    /// `department`, `phone`, `mobile`, `office`, `company`, as they gave them or their
+    /// organisation's directory did.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub details: std::collections::BTreeMap<String, String>,
+    /// The organisation's signature template last put in (its text, then its HTML): put in again
+    /// only when the organisation's changes, so one the person changed or removed stays so.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub org_signature: String,
 }
 
 impl AccountConfig {
@@ -241,6 +273,8 @@ impl AccountConfig {
             signature_html: _,
             signature_code: _,
             identities: _,
+            details: _,
+            org_signature: _,
             email,
             username,
             imap,
@@ -355,6 +389,27 @@ pub const MICROSOFT_NO_PASSWORDS: &str = "Microsoft doesn't accept passwords fro
 /// helps (signing in again, or Microsoft Graph).
 pub const MICROSOFT_IMAP_CLOSED: &str = "Microsoft signed you in, but its mail server won't open this mailbox over IMAP";
 
+/// Where Google's mail servers' app passwords are made.
+pub const GOOGLE_APP_PASSWORDS: &str = "https://myaccount.google.com/apppasswords";
+
+/// Why a Google account's password was refused when Google asks for an app password (issue
+/// #164): the account's own password isn't taken from mail apps while 2-Step Verification is on.
+/// Said in place of Google's English text, so it can be translated.
+pub const GOOGLE_APP_PASSWORD_NEEDED: &str = "Google doesn't let mail apps sign in with your Google password while 2-Step Verification is on. Make an app password at https://myaccount.google.com/apppasswords and enter it here instead.";
+
+/// Google's refusal of an account's own password where an app password is needed: IMAP's
+/// `[ALERT] Application-specific password required: https://support.google.com/…`, SMTP's
+/// `534-5.7.9 Application-specific password required.`
+pub fn google_wants_app_password(server_said: &str) -> bool {
+    server_said.to_ascii_lowercase().contains("application-specific password required")
+}
+
+/// An address at Gmail, or one whose mail servers are Google's (Google Workspace): its sign-in
+/// takes an app password when 2-Step Verification is on.
+pub fn google_mail(email: &str, imap_host: &str) -> bool {
+    matches!(lookalike::domain_of(email).as_str(), "gmail.com" | "googlemail.com") || oauth_provider_for(imap_host) == Some("google")
+}
+
 /// An account that signs in to Microsoft's servers with a password rather than Microsoft
 /// sign-in, which those servers refuse.
 pub fn microsoft_password_account(a: &AccountConfig) -> bool {
@@ -424,10 +479,24 @@ impl AccountConfig {
         !self.is_local() || self.is_calendar_only()
     }
 
+    /// Whether its mail is on an IMAP server (not downloaded with POP, nor reached through a web
+    /// API, nor on this computer alone): its rules may run there, through Sieve (issue #243).
+    pub fn is_imap(&self) -> bool {
+        !self.is_local() && !self.is_api() && self.pop.is_none()
+    }
+
     /// Whether the account works through a web API (JMAP, Graph or EWS) rather than IMAP and
     /// SMTP.
     pub fn is_api(&self) -> bool {
         self.jmap.is_some() || self.graph.is_some() || self.ews.is_some()
+    }
+
+    /// Whether it has a part in Send / Receive as Outlook's window shows it: a POP or IMAP
+    /// account, and an Exchange (EWS) one, whose folders are read one by one as an IMAP
+    /// account's are (issue #231: the window said nothing was going on while it was). Not a
+    /// JMAP or Microsoft Graph one, nor one with calendars alone.
+    pub fn sends_and_receives(&self) -> bool {
+        !self.is_calendar_only() && (self.ews.is_some() || !self.is_api())
     }
 }
 

@@ -76,8 +76,10 @@ impl Worker {
     /// main connection, which keeps it in the Outbox; refused: said.
     pub(crate) fn send_quick(&mut self, job: Job) {
         let Job::Send { id, raw, from, recipients, sent_folder, .. } = &job else { return };
+        let going = self.sending_one();
         match self.deliver(raw, from, recipients, sent_folder.as_deref()) {
             Ok(()) => {
+                self.transfer_ended(Transfer { done: 1, ..going }, None);
                 log::info!("{}: message {id} sent to {} recipient(s)", self.acc.id, recipients.len());
                 self.sink.emit(Event::Sent { account: self.id(), id: *id });
                 self.file_sent_quick(*id, raw, sent_folder.clone());
@@ -95,6 +97,7 @@ impl Worker {
                 if e.is_fatal() {
                     self.conn = None;
                 }
+                self.transfer_ended(going, Some(e.to_string()));
                 self.sink.emit(Event::SendFailed { account: self.id(), id: *id, error: e.to_string() });
             }
         }
@@ -150,7 +153,8 @@ impl Worker {
 
     /// The account's folder for `role` (Sent Items, Drafts) on an IMAP server that lists none:
     /// one there by its name without the role (another client's), else one made, `name` or
-    /// `INBOX.name` on a server that keeps every folder in the Inbox. Connects to make it.
+    /// `INBOX.name` on a server that keeps every folder in the Inbox, and the folders listed
+    /// again. Connects to make it.
     pub(crate) fn role_folder(&mut self, role: FolderRole, name: &str) -> Result<Option<String>> {
         if let Some(f) = self.folders.iter().find(|f| f.role == role) {
             return Ok(Some(f.path.clone()));
@@ -190,11 +194,25 @@ impl Worker {
             match self.client()?.create(&name) {
                 Ok(()) => {
                     log::info!("{}: no {role:?} folder on the server; made {name}", self.acc.id);
-                    self.folders.retain(|f| f.path != name);
-                    self.folders.push(Folder { account: self.id(), path: name.clone(), delimiter, role, selectable: true, ..Default::default() });
-                    sort_folders(&mut self.folders);
-                    self.publish_folders();
-                    return Ok(Some(name));
+                    // The folders listed again, not this connection's list with the new one put
+                    // in: that list may be from before the account's other connection made one
+                    // (Sent Items, as a message went), and said, it took that one out of the
+                    // account's folders until they were listed again (found on Dovecot: Drafts
+                    // made for a draft, and the account had no Sent folder for a moment).
+                    let second = self.main.is_some();
+                    let listed = self.relist_as(second);
+                    let unlisted = !self.folders.iter().any(|f| f.role == role);
+                    if unlisted {
+                        // Not listed yet, or not listed at all: known here as made.
+                        self.folders.retain(|f| f.path != name);
+                        self.folders.push(Folder { account: self.id(), path: name.clone(), delimiter, role, selectable: true, ..Default::default() });
+                        sort_folders(&mut self.folders);
+                    }
+                    // A list that couldn't be read again isn't said: the one here may be old.
+                    if listed && (second || unlisted) {
+                        self.publish_folders();
+                    }
+                    return Ok(self.folders.iter().find(|f| f.role == role).map(|f| f.path.clone()).or(Some(name)));
                 }
                 // Not allowed there (a server that keeps folders in the Inbox): the next name.
                 Err(NetError::No(m)) => log::info!("{}: making {name}: {m}", self.acc.id),
@@ -321,7 +339,10 @@ impl Worker {
     }
 
     pub(crate) fn send(&mut self, id: u64, raw: &[u8], from: &str, recipients: &[String], sent_folder: Option<String>) {
+        let going = self.sending_one();
         let sent = self.deliver(raw, from, recipients, sent_folder.as_deref());
+        // Kept in the Outbox to go later, or refused: either way it didn't go now.
+        self.transfer_ended(Transfer { done: u32::from(sent.is_ok()), ..going }, sent.as_ref().err().map(ToString::to_string));
         if let Err(e) = sent {
             if e.is_retryable() {
                 // Offline or asked to wait: keep it in the Outbox and send it on reconnect.
@@ -354,21 +375,32 @@ impl Worker {
     /// up later (still offline); a message refused for good stays, marked with the error.
     pub(crate) fn flush_outbox(&mut self) {
         self.store.outbox_sweep(&self.acc.id);
-        for mut item in self.store.outbox(&self.acc.id) {
-            // Sent, or refused for good, already: the Outbox couldn't be told.
-            if self.outbox_done.contains(&item.id) {
+        let items = self.store.outbox(&self.acc.id);
+        // Sent, or refused for good, already (the Outbox couldn't be told); refused for good:
+        // waits for the user to edit or delete it; held back (Delay Delivery) until its time,
+        // then dated when it goes.
+        let due = |done: &std::collections::HashSet<u64>, item: &OutboxItem| !done.contains(&item.id) && !item.refused && item.not_before <= now();
+        let total = u32::try_from(items.iter().filter(|i| due(&self.outbox_done, i)).count()).unwrap_or(u32::MAX);
+        let mut going = Transfer { total, ..Transfer::working(TransferKind::Sending) };
+        self.tell_transfer(going.clone());
+        let mut pace = transfers::Pace::default();
+        let mut refused = None;
+        for mut item in items {
+            if !due(&self.outbox_done, &item) {
                 continue;
             }
-            // Refused for good: waits for the user to edit or delete it. Held back (Delay
-            // Delivery) until its time; then dated when it goes.
-            if item.refused || item.not_before > now() {
-                continue;
+            if self.cancel_asked() {
+                break;
+            }
+            if pace.due() {
+                self.tell_transfer(going.clone());
             }
             let Some(raw) = self.store.outbox_raw(&self.acc.id, item.id) else { continue };
             let raw = if item.not_before > 0 { mailcraft_mime::with_date(&raw, now()) } else { raw };
             let sent = self.deliver(&raw, &item.from, &item.recipients, item.sent_folder.as_deref());
             match sent {
                 Ok(()) => {
+                    going.done = going.done.saturating_add(1);
                     // Left in the Outbox, it would go again.
                     let kept = self.store.outbox_remove(&self.acc.id, item.id).err();
                     if kept.is_some() {
@@ -397,13 +429,16 @@ impl Worker {
                         }
                     }
                     if retry {
+                        self.transfer_ended(going, Some(e.to_string()));
                         self.sink.emit(Event::Queued { account: self.id(), id: item.id, error: e.to_string(), kind: e.failure() });
                         return;
                     }
+                    refused = Some(e.to_string());
                     self.sink.emit(Event::SendFailed { account: self.id(), id: item.id, error: e.to_string() });
                 }
             }
         }
+        self.transfer_ended(going, refused);
     }
 
     /// A message went out: tell the engine and file a copy in Sent.

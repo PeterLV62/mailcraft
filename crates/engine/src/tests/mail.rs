@@ -4,9 +4,12 @@ use super::*;
 
 mod across;
 mod big_moves;
+mod conversations;
 mod deferred;
 mod echo;
 mod follow_up;
+mod kept_unread;
+mod mark_all;
 mod marks;
 mod moving;
 mod nav;
@@ -413,6 +416,24 @@ fn web_pictures_load_only_when_asked() {
     assert!(!s.pictures_load_alone(), "in Junk");
     s.run("view.autoPictures", &json!({"on": false})).unwrap();
     assert!(!s.pictures_allowed(), "off again: it asks");
+    // Issue #276: every message's, looking suspicious or not, but Junk's and blocked senders'.
+    store.write_body(&key(1), mail("fail").as_bytes()).unwrap();
+    s.apply(Event::Body { key: key(1), raw: mail("fail").into_bytes() });
+    s.run("view.webPictures", &json!({"load": "always"})).unwrap();
+    assert!(s.prefs.auto_pictures && s.prefs.all_pictures);
+    assert!(!s.pictures_allowed(), "in Junk: it asks");
+    let inbox =
+        mailcraft_model::Folder { account: id.clone(), path: "INBOX".into(), role: FolderRole::Inbox, selectable: true, ..Default::default() };
+    s.apply(Event::Folders { account: id.clone(), folders: vec![inbox] });
+    assert!(s.pictures_allowed(), "failed, and shown all the same");
+    s.prefs.blocked_senders.insert("news@shop.example".into());
+    assert!(!s.pictures_allowed(), "a blocked sender's ask");
+    s.prefs.blocked_senders.clear();
+    s.run("view.webPictures", &json!({"load": "safe"})).unwrap();
+    assert!(!s.pictures_allowed(), "unless suspicious: failed, so it asks");
+    s.run("view.webPictures", &json!({"load": "ask"})).unwrap();
+    assert!(!s.prefs.auto_pictures && !s.prefs.all_pictures);
+    assert!(s.run("view.webPictures", &json!({"load": "sometimes"})).is_err());
 }
 
 #[test]
@@ -579,6 +600,22 @@ fn the_reading_pane_marks_mail_read_as_chosen() {
     assert!(!seen(&s, &unread[0]));
     s.run("message.popOut", &json!({"key": unread[0].to_id()})).unwrap();
     assert!(seen(&s, &unread[0]), "opened in its own window");
+    // The reading pane off: chosen (clicked, or passed over with the arrow keys) isn't shown, so
+    // isn't read, whatever the options say (#146); its own window still reads it.
+    s.run("view.readingOptions", &json!({"markRead": true, "when": "shown", "after": 0})).unwrap();
+    s.run("view.readingPane", &json!({"value": "off"})).unwrap();
+    s.selection = vec![unread[1].clone(), unread[3].clone()];
+    s.run("mail.markUnread", &json!({})).unwrap();
+    s.open_message(&unread[1]);
+    s.open_message(&unread[3]);
+    s.clock.now += 60;
+    s.tick();
+    assert!(!seen(&s, &unread[1]) && !seen(&s, &unread[3]), "not shown, not read");
+    s.run("message.popOut", &json!({"key": unread[1].to_id()})).unwrap();
+    assert!(seen(&s, &unread[1]), "opened in its own window");
+    s.run("view.readingPane", &json!({"value": "right"})).unwrap();
+    s.open_message(&unread[3]);
+    assert!(seen(&s, &unread[3]), "shown once the pane is back");
     assert!(s.run("view.readingOptions", &json!({"when": "sometime"})).is_err());
     let back: crate::Prefs = serde_json::from_value(json!({"markReadOnOpen": false})).unwrap();
     assert_eq!(

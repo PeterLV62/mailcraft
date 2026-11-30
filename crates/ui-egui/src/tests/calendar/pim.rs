@@ -542,3 +542,157 @@ fn email_on_a_card_named_last_first_writes_to_that_person() {
     assert_eq!(people.len(), 1, "{to}");
     assert_eq!((people[0].name.as_str(), people[0].email.as_str()), ("Park, Ann", "ann@studio.example"));
 }
+
+/// Every label of the event, task and contact forms fits their label column, in every language
+/// (#198: Hungarian's "Ismétlődés gyakorisága", Repeats every, ran into its field, and labels in
+/// German, Spanish, Polish, Russian and Slovak too); and the lists the column is measured from
+/// hold every label the forms give a row.
+#[test]
+fn form_labels_fit_their_column() {
+    use crate::pim_dialogs::{CONTACT_FORM_LABELS, ICON_FORM_LABELS, ICON_W, LABEL_W_MAX, label_column};
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/dialogs");
+    let mut files = vec![dir.join("pim_dialogs.rs")];
+    // Its files, and those of its folders (`meeting/`).
+    let mut folders = vec![dir.join("pim_dialogs")];
+    while let Some(folder) = folders.pop() {
+        for path in std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().path()) {
+            if path.is_dir() { folders.push(path) } else { files.push(path) }
+        }
+    }
+    let mut seen = 0;
+    for file in files {
+        let src = std::fs::read_to_string(&file).unwrap();
+        for call in src.split("form_row(ui, t, ").skip(1) {
+            // The label, where it's written in the call (the contact's emails and phones are
+            // named in a list of their own).
+            let Some((args, _)) = call.split_once(", |ui|") else { continue };
+            let Some(label) = args.split('"').nth(1).filter(|l| !l.is_empty()) else { continue };
+            let list: &[&str] = if call.starts_with("true") { &ICON_FORM_LABELS } else { &CONTACT_FORM_LABELS };
+            assert!(list.contains(&label), "{label:?} ({}) isn't in its form's labels", file.display());
+            seen += 1;
+        }
+    }
+    assert!(seen > 30, "{seen}");
+
+    let (mut a, _) = app("form-labels");
+    let ctx = egui::Context::default();
+    for lang in crate::i18n::Lang::for_picker() {
+        a.ui.language = lang.code().to_string();
+        crate::i18n::set_current(lang);
+        let input = RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))), ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| {
+            a.ui(ui);
+            for (icons, labels, indent) in [(true, &ICON_FORM_LABELS[..], ICON_W), (false, &CONTACT_FORM_LABELS[..], 0.0)] {
+                let column = label_column(ui, icons);
+                assert!(column < LABEL_W_MAX, "{}: the column is at its widest", lang.code());
+                for l in labels {
+                    let w =
+                        ui.painter().layout_no_wrap(crate::i18n::t(l).to_string(), crate::theme::regular(13.0), egui::Color32::PLACEHOLDER).size().x;
+                    assert!(indent + w < column, "{}: {l:?} is {w} wide, in a column {column} wide", lang.code());
+                }
+            }
+        });
+        out.textures_delta.clear();
+    }
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+}
+
+/// People sorted by last name (issue #244): each still shown by their name as it reads, filed
+/// under their last name's letter, and back by first name when chosen again.
+#[test]
+fn people_sort_by_last_name() {
+    let (mut a, _) = app("people-last-name");
+    for name in ["Tamsin Rook", "Ivo Marsh", "Quinn Ashby", "Lena van Ford"] {
+        a.run("contact.create", json!({ "name": name }));
+    }
+    // Ours in the order shown, each with the letter it's under.
+    let order = |a: &mut MailApp| -> Vec<(String, char)> {
+        let list = crate::panes::people::shown(&a.session, &mut a.ui);
+        let mut letter = '?';
+        let mut out = Vec::new();
+        for line in &list.lines {
+            match line {
+                crate::panes::people::Line::Letter(c) => letter = *c,
+                crate::panes::people::Line::Person(i) => {
+                    let at = &list.at[*i];
+                    if let Some(p) = crate::shown::person(&a.session, at) {
+                        let name = p.card.display();
+                        if ["Tamsin Rook", "Ivo Marsh", "Quinn Ashby", "Lena van Ford"].contains(&name.as_str()) {
+                            out.push((name, letter));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    };
+    let pairs = |v: &[(&str, char)]| v.iter().map(|(n, c)| (n.to_string(), *c)).collect::<Vec<_>>();
+    assert_eq!(order(&mut a), pairs(&[("Ivo Marsh", 'I'), ("Lena van Ford", 'L'), ("Quinn Ashby", 'Q'), ("Tamsin Rook", 'T')]));
+    a.ui.people_list.by_last_name = true;
+    assert_eq!(order(&mut a), pairs(&[("Quinn Ashby", 'A'), ("Lena van Ford", 'F'), ("Ivo Marsh", 'M'), ("Tamsin Rook", 'R')]));
+    a.ui.people_list.by_last_name = false;
+    assert_eq!(order(&mut a)[0], ("Ivo Marsh".to_string(), 'I'));
+}
+
+/// Issue #279: an event's form offers the other calendars of its account (a CalDAV account's),
+/// and saved with another picked, the event moves there; a meeting on the server isn't offered
+/// this computer's calendar, and an Exchange account's form offers none.
+#[test]
+fn an_events_form_moves_it_to_another_calendar() {
+    let (mut a, _) = app("event-move");
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    // Tall enough for a meeting's form, its box on screen.
+    crate::tests::windows::layout::SIZE.with(|s| s.set(egui::vec2(1280.0, 1400.0)));
+    const WORK: &str = "https://dav.example/cal/work/";
+    const HOME: &str = "https://dav.example/cal/home/";
+    let cal = |id: &str, name: &str| mailcraft_engine::model::pim::CalendarInfo { id: id.into(), name: name.into(), ..Default::default() };
+    {
+        let p = a.session.pim.get_mut("sample").unwrap();
+        p.caldav_home = Some("https://dav.example/cal/".into());
+        p.calendars.extend([cal(WORK, "Work"), cal(HOME, "Home")]);
+    }
+    let made = |a: &mut MailApp, p: serde_json::Value| a.session.run("event.create", &p).unwrap()["uid"].as_str().unwrap().to_string();
+    let gym = made(&mut a, json!({"summary": "Gym", "start": "2026-12-01T09:00", "calendar": WORK}));
+    let plan = made(&mut a, json!({"summary": "Plan", "start": "2026-12-01T11:00", "calendar": WORK, "attendees": "Zoe Park <zoe@studio.example>"}));
+    let start = |a: &MailApp, uid: &str| a.session.find_event(uid).unwrap().1.event.start;
+    // The choices drawn: the box opened.
+    let offered = |a: &mut MailApp, uid: &str| {
+        a.ui.dialog = Dialog::open_event(&a.session, uid, start(a, uid));
+        for _ in 0..5 {
+            frame(&ctx, a, vec![]);
+        }
+        // The form's box, not the Calendar module's button of the same name.
+        let size = crate::tests::windows::layout::SIZE.with(std::cell::Cell::get);
+        let boxed = named(&ctx, a, size).into_iter().find(|n| n.label.as_deref() == Some("Calendar") && n.role == egui::accesskit::Role::ComboBox);
+        let Some(at) = boxed.and_then(|n| n.centre()) else {
+            a.ui.dialog = None;
+            return Vec::new();
+        };
+        click(&ctx, a, at);
+        for _ in 0..2 {
+            frame(&ctx, a, vec![]);
+        }
+        let texts = drawn_strings(&ctx, a, egui::vec2(1280.0, 1400.0));
+        // Closed again, as the next form's box shares its id.
+        click(&ctx, a, at);
+        frame(&ctx, a, vec![]);
+        a.ui.dialog = None;
+        ["Work", "Home", "Calendar"].into_iter().filter(|n| texts.iter().any(|t| t.starts_with(&format!("{n} · ")))).collect::<Vec<_>>()
+    };
+    assert_eq!(offered(&mut a, &gym), ["Work", "Home", "Calendar"]);
+    assert_eq!(offered(&mut a, &plan), ["Work", "Home"], "a meeting on the server stays there");
+
+    // Saved unchanged: not moved; with Home picked: moved there.
+    let Some(Dialog::Event(mut f)) = Dialog::open_event(&a.session, &gym, start(&a, &gym)) else { panic!("no form") };
+    assert!(f.params().get("calendar").is_none(), "{}", f.params());
+    f.calendar = f.calendars.iter().position(|c| c.1 == HOME).unwrap();
+    let params = f.params();
+    assert_eq!(params["calendar"], HOME);
+    a.act(crate::Action::Submit("event.update", params));
+    assert_eq!(a.session.find_event(&gym).unwrap().1.calendar, HOME);
+
+    // Exchange's calendars (no CalDAV home): no box.
+    a.session.pim.get_mut("sample").unwrap().caldav_home = Some(String::new());
+    assert!(offered(&mut a, &gym).is_empty());
+}

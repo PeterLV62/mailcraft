@@ -12,6 +12,8 @@
 //! additionally fenced with `catch_unwind` and size caps, since mail is hostile input.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+mod clipboard;
+pub use clipboard::windows_clipboard_html;
 mod css;
 mod header;
 pub use header::{field_span, header_end, header_field, header_fields, report_type, without_line_end, written_message_id};
@@ -19,7 +21,7 @@ pub mod layout;
 pub use attachments::office;
 pub use rich::markup;
 pub mod rich;
-pub use outgoing::reply::{ReplyMode, quoted_body, reply, reply_doc, reply_head_doc};
+pub use outgoing::reply::{QuoteWords, ReplyMode, quoted_body, reply, reply_doc, reply_head_doc};
 
 use mail_builder::MessageBuilder;
 use mail_builder::headers::content_type::ContentType;
@@ -40,11 +42,13 @@ pub use smime::pgp;
 /// Outlook's RTF bodies for tests (`test-support`).
 #[cfg(any(test, feature = "test-support"))]
 pub use tnef::fixtures as tnef_fixtures;
+mod tables;
+pub use tables::{Pasted, PastedTable, TABLE_CELLS_MAX, TABLE_CLASS, TABLE_CODE_MAX, pasted_tables};
 mod trackers;
 pub use attachments::{
     AttachmentInfo, AttachmentKind, HtmlRefs, MAX_WANTED, PendingFile, TEXT_FIRST, attachment_data, attachment_out, attachment_text,
-    attachments_data, attachments_moved, attachments_out, craft_app_for, draft_carries_files, index_doc, is_text_first, kind_of, part_name,
-    quoted_pictures_given, text_first, text_preview_kind,
+    attachments_data, attachments_moved, attachments_out, craft_app_for, data_picture, draft_carries_files, index_doc, is_text_first, kind_of,
+    part_name, quoted_pictures_given, text_first, text_preview_kind,
 };
 #[doc(hidden)]
 pub use attachments::{IndexStats, index_doc_stats};
@@ -179,6 +183,7 @@ fn summary_from_message(m: &Message<'_>, key: MessageKey, flags: Flags, size: u3
         preview: preview(&text),
         modseq: 0,
         bulk: is_bulk(m),
+        list_id: list_id(m),
         smime: m.root_part().content_type().map_or(mailcraft_model::Smime::None, |c| {
             mailcraft_model::Smime::from_content_type(
                 c.ctype(),
@@ -248,6 +253,16 @@ pub(crate) fn importance(m: &Message<'_>) -> i8 {
         _ => 0,
     }
 }
+
+/// The list a message came through, as its `List-Id` says (RFC 2919), on one line: at most
+/// [`LIST_ID_MAX`] characters of it (a hostile header's length aside).
+fn list_id(m: &Message<'_>) -> String {
+    let v = header_raw(m.root(), "List-Id").unwrap_or_default();
+    v.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(LIST_ID_MAX).collect()
+}
+
+/// The most of a `List-Id` kept (RFC 2919's list id is at most 255 characters, a name before it).
+const LIST_ID_MAX: usize = 400;
 
 /// Mail sent in bulk: lists, newsletters, notifications (RFC 2369 `List-*`, RFC 2919 `List-Id`,
 /// RFC 3834 `Auto-Submitted`, the de-facto `Precedence: bulk|list|junk`, and no-reply senders).
@@ -351,6 +366,10 @@ pub struct Span {
     /// How big it is, in pixels, as the message sets it (`font-size`, `<font size>`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<u16>,
+    /// The typeface it's in, as the message sets it (`font-family`, `<font face>`): its first,
+    /// none for a generic one or MailCraft's own (issue #323: shown and printed in it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font: Option<String>,
     /// Raised or lowered, smaller (`<sup>`, `<sub>`).
     #[serde(default, skip_serializing_if = "Rise::is_normal")]
     pub rise: Rise,
@@ -423,13 +442,24 @@ pub fn parse(raw: &[u8]) -> Option<Parsed> {
             }
             // Flowing text at the size it sets; a layout has its own ([`layout::Block`]).
             let sized = if layout.is_empty() { layout::sized_html(h) } else { None };
-            (html::html_to_rich_within(sized.as_deref().unwrap_or(h), WRITTEN_MAX, r.hidden), images, layout)
+            let (text, faces) = sized.as_ref().map_or((h, &[][..]), |(s, f)| (s.as_str(), f.as_slice()));
+            (html::html_to_rich_within(text, WRITTEN_MAX, r.hidden, faces), images, layout)
         }
         _ => (Vec::new(), Vec::new(), Vec::new()),
     };
     let (text, had_html) = shown_text(&m, real_html, &tnef_body, html.as_deref(), standing_in.as_deref(), ready.as_ref());
     let attachments = attached.into_iter().map(|a| a.info).collect();
-    let unsubscribe = m.list_unsubscribe().and_then(|a| a.first()).and_then(|x| x.address()).map(|t| t.trim_matches(['<', '>']).to_string());
+    // A mailing list's way out: its web page when it gives one (issue #272: opened as a link,
+    // asking there), else the first it gives (a mail address).
+    let ways: Vec<String> = m
+        .list_unsubscribe()
+        .map(|a| a.mailboxes().filter_map(|x| x.address()).map(|t| t.trim_matches(['<', '>']).to_string()).collect())
+        .unwrap_or_default();
+    let unsubscribe = ways
+        .iter()
+        .find(|w| w.to_ascii_lowercase().starts_with("https://") || w.to_ascii_lowercase().starts_with("http://"))
+        .or(ways.first())
+        .cloned();
     Some(Parsed {
         subject: fields::subject(&m),
         from: addrs(fields::from(&m)).into_iter().next().unwrap_or_default(),

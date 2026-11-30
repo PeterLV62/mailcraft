@@ -11,9 +11,10 @@ use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
 use crate::{NetError, Result};
 
+pub(crate) mod binding;
 pub(crate) mod trust;
 pub use trust::Trusted;
-pub(crate) use trust::{system_roots, system_verifier};
+pub(crate) use trust::system_verifier;
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 pub const IO_TIMEOUT: Duration = Duration::from_secs(60);
@@ -74,7 +75,7 @@ impl Timeouts for TcpStream {
 }
 
 /// What every TLS connection trusts: the bundled Mozilla roots and the system's, less what the
-/// system distrusts ([`trust`]). SMTP's lettre checks the same way ([`trust::check_chain`]).
+/// system distrusts ([`trust`]).
 fn tls_config() -> Result<Arc<ClientConfig>> {
     static CONFIG: OnceLock<std::result::Result<Arc<ClientConfig>, String>> = OnceLock::new();
     CONFIG.get_or_init(|| trust::system_verifier().and_then(trust::client_config)).clone().map_err(NetError::Tls)
@@ -227,16 +228,24 @@ pub fn starttls(plain: Stream, unread: usize, host: &str, trusted: Trusted<'_>) 
 /// The handshake of [`tls`] (`trusted` is `None`: a web address, checked as ever, wherever it
 /// is) and of [`tls_trusting`].
 fn handshake(sock: TcpStream, host: &str, trusted: Option<Trusted<'_>>) -> Result<Stream> {
-    let name = ServerName::try_from(host.to_string()).map_err(|e| NetError::Tls(format!("{host}: {e}")))?;
+    match trusted {
+        Some(trusted) => tls_checked(sock, host, trust::system_verifier().map_err(NetError::Tls)?, trusted),
+        None => secure(sock, host, tls_config()?, None),
+    }
+}
+
+/// [`tls_trusting`], the usual check being `usual` (the system's, or a test's stand-in for it).
+pub(crate) fn tls_checked(sock: TcpStream, host: &str, usual: Arc<trust::Distrusting>, trusted: Trusted<'_>) -> Result<Stream> {
     let here = sock.peer_addr().is_ok_and(|a| on_this_computer(a.ip()));
-    let local = trusted.map(|trusted| trust::system_verifier().map(|usual| trust::Own::new(usual, trusted, host, here)));
-    let (config, local) = match local {
-        Some(check) => {
-            let check = check.map_err(NetError::Tls)?;
-            (trust::client_config(Arc::clone(&check)).map_err(NetError::Tls)?, Some(check))
-        }
-        None => (tls_config()?, None),
-    };
+    let check = trust::Own::new(usual, trusted, host, here);
+    let config = trust::client_config(Arc::clone(&check)).map_err(NetError::Tls)?;
+    secure(sock, host, config, Some(check))
+}
+
+/// The handshake itself, `config` checking the server's certificates; `local`, the account's
+/// own check, says which certificate it refused, for the user to be asked.
+fn secure(sock: TcpStream, host: &str, config: Arc<ClientConfig>, local: Option<Arc<trust::Own>>) -> Result<Stream> {
+    let name = ServerName::try_from(host.to_string()).map_err(|e| NetError::Tls(format!("{host}: {e}")))?;
     let conn = ClientConnection::new(config, name).map_err(|e| NetError::Tls(e.to_string()))?;
     let mut s = StreamOwned::new(conn, sock);
     // Finish the handshake now so certificate problems surface as TLS errors, not later I/O.
@@ -244,11 +253,33 @@ fn handshake(sock: TcpStream, host: &str, trusted: Option<Trusted<'_>>) -> Resul
         if let Err(e) = s.conn.complete_io(&mut s.sock) {
             return Err(match local.as_ref().and_then(|l| l.refused()) {
                 Some(shown) => NetError::Untrusted(Box::new(shown)),
-                None => NetError::Tls(e.to_string()),
+                None => NetError::Tls(handshake_failed(host, &e)),
             });
         }
     }
     Ok(Stream::Tls(Box::new(s)))
+}
+
+/// What a handshake that failed says. A server that hangs up on MailCraft's hello, or answers
+/// that they have no encryption in common, most likely offers only what's older than MailCraft
+/// uses (TLS 1.0 or 1.1, or TLS 1.2 with CBC ciphers alone): said so, with the server's name.
+/// An Exchange 2013 server reset the connection, and all that was said was the system's "an
+/// existing connection was forcibly closed", in its language (#153).
+fn handshake_failed(host: &str, e: &io::Error) -> String {
+    use rustls::{AlertDescription as A, Error as E};
+    let hung_up = matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::UnexpectedEof);
+    let refused = e
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<E>())
+        .is_some_and(|r| matches!(r, E::AlertReceived(A::HandshakeFailure | A::ProtocolVersion | A::InsufficientSecurity) | E::PeerIncompatible(_)));
+    if !(hung_up || refused) {
+        return e.to_string();
+    }
+    log::warn!("{host}: the secure connection failed as it began: {e}");
+    format!(
+        "{host} ended the connection as it was being secured ({e}): it may offer only older encryption than MailCraft \
+         uses (TLS 1.0 or 1.1, or TLS 1.2 without an ECDHE cipher with AES-GCM or ChaCha20), which the server's administrator can turn on"
+    )
 }
 
 #[cfg(test)]
@@ -297,6 +328,25 @@ mod tests {
         let by_name = why("localhost");
         assert!(by_name.contains("only addresses on the internet"), "a name resolving to it too: {by_name}");
         assert!(super::tcp("127.0.0.1", port).is_ok(), "the account's own servers may be anywhere");
+    }
+
+    /// A server that hangs up on the hello (as Exchange 2013 on an older Windows Server did,
+    /// #153) is said by name, with what's likely wrong; not only as the system's words for a
+    /// connection closed.
+    #[test]
+    fn a_server_that_hangs_up_on_the_hello_says_why_it_may_have() {
+        let server = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let hangs_up = std::thread::spawn(move || {
+            let (mut c, _) = server.accept().unwrap();
+            // Some of the hello read, the rest left unread: closing then resets the connection.
+            let mut first = [0u8; 5];
+            let _ = std::io::Read::read_exact(&mut c, &mut first);
+        });
+        let sock = super::tcp("127.0.0.1", port).unwrap();
+        let e = super::tls(sock, "mail.example.com").err().map(|e| e.to_string()).unwrap_or_default();
+        hangs_up.join().unwrap();
+        assert!(e.contains("mail.example.com ended the connection as it was being secured") && e.contains("TLS 1.0"), "{e}");
     }
 
     #[test]

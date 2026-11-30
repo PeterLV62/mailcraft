@@ -2,8 +2,11 @@
 
 use super::*;
 
+mod check_names;
 mod drafts;
 mod files;
+mod fonts;
+mod groups;
 mod identities;
 mod pictures;
 mod quote;
@@ -11,6 +14,9 @@ mod reactions;
 mod sending;
 mod signature_code;
 mod signatures;
+mod spelling;
+mod tables;
+mod undo_send;
 
 #[test]
 fn compose_reply_and_send_locally() {

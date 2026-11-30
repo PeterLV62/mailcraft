@@ -1,7 +1,7 @@
 # Architecture
 
 This page explains how MailCraft's crates fit together and why they are split this way. It is for
-contributors. The rules every change follows are in [`CLAUDE.md`](../CLAUDE.md); what each version
+contributors. The rules every change follows are in [`AGENTS.md`](../AGENTS.md); what each version
 added is in the [changelog](../CHANGELOG.md).
 
 ## How a click becomes network work
@@ -47,6 +47,11 @@ In the browser (`apps/mailcraft-web`), the same `ui-egui` and engine run over JM
 - `net` covers IMAP, POP3, SMTP, JMAP push, Microsoft Graph, EWS with NTLM (Windows sign-in over
   HTTP, and over IMAP, POP3 and SMTP when an account asks for it), CalDAV/CardDAV, ManageSieve,
   HTTP, DNS and OAuth.
+- The mail protocols' clients are MailCraft's own (IMAP with `imap-proto`'s parser), over one
+  connection layer, `net/src/stream.rs`: TLS through rustls, and one check of a server's
+  certificate, in the handshake, for every protocol. SMTP used `lettre` until 0.43: its strict
+  reading of replies (#309) couldn't be fixed from outside it, and it checked certificates only
+  after its own handshake.
 - `keys` is the one crate with `unsafe`. The crate denies it, and only `windows/cng.rs` and
   `macos/sec.rs` allow it.
 - `.pst` files (Outlook data files) go through MailCraft's own crate, `pst`, written from
@@ -62,7 +67,7 @@ In the browser (`apps/mailcraft-web`), the same `ui-egui` and engine run over JM
 ## Source layout
 
 Code is split by topic. `foo.rs` sits beside a `foo/` folder and declares its pieces; there is no
-`mod.rs`. A big type keeps one `impl`, continued across files. The size limits are in `CLAUDE.md`,
+`mod.rs`. A big type keeps one `impl`, continued across files. The size limits are in `AGENTS.md`,
 and `cargo xtask sizes` enforces them.
 
 | Where | What |
@@ -112,7 +117,12 @@ How it works:
 - **The open message** can be parsed on the reading lane (`session/opening/prepare.rs`). A command
   that acts on it finishes parsing the body first. The CLI and the tests always parse straight
   away.
-- **Tasks** live in each account's `pim.json`, on this computer only.
+- **Tasks** live in each account's `pim.json`; an on-premises Exchange account's also in its
+  mailbox's Tasks folder, synced as its notes are (`net/src/exchange/ews_pim/tasks.rs`); a
+  CalDAV account's also in its server's task lists, the calendar collections that take `VTODO`s,
+  read in the same pass as the calendars (a collection holding both read once,
+  `net/src/protocols/dav/syncing/reading.rs`) and merged per list as events are per calendar
+  (`engine/src/session/pim/sync.rs`).
 - **Sending:** `Session::send_block` says why an account can't send. `Session::deliver`, which
   every way of sending goes through, refuses to send from such an account.
 
@@ -255,6 +265,7 @@ MailCraft uses what the other Craft apps share where it fits, so the suite's fix
 |---|---|---|
 | `craft-atomic` (craft-libs) | yes: `crates/store/src/files/atomic.rs` | The cache's file writes: a new scratch file never written through one at its name, a plain flush where a Mac's network share refuses a full one, renames tried again while Windows holds a file |
 | `craft-docpath` (craft-libs) | yes: `.pst` linked files | Whether a path a data file names is a local file: device names, Windows' file streams and `\\?\` forms refused |
+| `craft-proof` (craft-libs) | yes: `crates/ui-egui/src/rich_edit/spelling.rs` | Spelling as you type (#174): the words it knows, its suggestions, the user's words. Built without `craft-i18n`'s data, so English is its built-in word list and other languages are the system's Hunspell dictionaries |
 | craft-fonts, craft-common-actions | yes | The fonts in releases; CI, packaging lint and the FreeBSD and Windows ARM64 builds |
 | Dependabot, `SECURITY.md` | yes | Weekly grouped dependency updates; private vulnerability reports |
 | `craft-update` (craft-libs) | no | Built for signed suite releases: it refuses unsigned builds on Windows and macOS (an Apple team of the suite's), skips pre-releases, and wants an asset's version to equal its tag's. MailCraft's own updater (`docs/updates.md`) takes its ways of telling installs apart instead |
@@ -264,11 +275,11 @@ MailCraft uses what the other Craft apps share where it fits, so the suite's fix
 | Flatpak OCI publishing (`flatpak-oci.sh`) | no | Publishes to storytold's registry from the shared release, which MailCraft's releases don't use; a Flatpak updates through the software installer |
 | SonarCloud | no | Needs a SonarCloud project and token for ZIDAN44, and its coverage builds run on every push |
 | Contributor credits (`contributors/`) | no | The generator is shared, but the About page credits are each app's own code, for one maintainer |
-| Other craft-libs crates | no | Nothing to replace (audio, PDF, raster, fonts for documents), or a larger rewrite than they'd save (`craft-ui`, `craft-menu`, `craft-print`, `craft-proof`) |
+| Other craft-libs crates | no | Nothing to replace (audio, PDF, raster, fonts for documents), or a larger rewrite than they'd save (`craft-ui`, `craft-menu`, `craft-print`) |
 
 ## Crash safety
 
-MailCraft must never crash; the rules are in `CLAUDE.md`. `Session::run`, lanes and the
+MailCraft must never crash; the rules are in `AGENTS.md`. `Session::run`, lanes and the
 importer's lanes catch escaped panics. A damaged cache file or index is set aside, never fatal.
 
 ## Tests

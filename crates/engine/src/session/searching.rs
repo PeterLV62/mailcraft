@@ -9,6 +9,7 @@ use mailcraft_store::search::Reader;
 
 use super::*;
 
+mod agents;
 mod finish;
 mod folded;
 mod folder_text;
@@ -17,10 +18,12 @@ mod kept;
 mod look_up;
 mod matching;
 mod merge;
+mod person;
 mod publish;
 mod run;
 mod work;
 
+pub use person::{PersonActivity, PersonFile, PersonLink, PersonMeeting, PersonPeer, PersonThread};
 pub use run::{SearchProgress, SearchStats};
 pub use work::SearchWork;
 
@@ -417,6 +420,7 @@ impl Session {
             && ss.pending > 0
         {
             self.jobs.push(Job::StopSearch);
+            self.archive_search_cut();
         }
     }
 

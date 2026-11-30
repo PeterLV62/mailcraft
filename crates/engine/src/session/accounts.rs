@@ -2,14 +2,20 @@
 
 use super::*;
 
+mod archiving;
+mod auto_archive;
 mod importing;
 mod mailbox_settings;
 mod trusting;
+pub(in crate::session) use archiving::ArchiveReport;
+pub(crate) use archiving::Archiving;
+pub(crate) use auto_archive::RuleChange;
+pub use auto_archive::{AgeUnit, ArchiveRule, AutoArchive, AutoArchiving, FolderArchive};
 #[cfg(test)]
 pub(crate) use importing::REMOVE_BACKSTOP;
 pub(crate) use importing::data_file_path;
 pub use importing::{Changes, ImportState, Imports};
-pub use mailbox_settings::{Compacting, Compaction, IDLE_AFTER_S};
+pub use mailbox_settings::{Compacting, Compaction, IDLE_AFTER_S, ReplyTime};
 pub use trusting::TrustedCertificate;
 
 /// A local account with more messages than this keeps the counts it saved when it opens, rather
@@ -44,6 +50,15 @@ pub(super) struct ExportLeft {
     pub(super) folders: usize,
 }
 
+/// An account's mail being written to an Outlook data file ([`Session::exporting_now`]).
+#[derive(Clone, Debug)]
+pub(crate) struct Exporting {
+    account: String,
+    path: String,
+    /// Messages written so far, as the export last said.
+    messages: usize,
+}
+
 impl Session {
     /// The accounts the cache keeps, with their folders. Remote ones get a `Start` job (password
     /// from the keychain); local ones are counted again, unless big; what's already cached isn't new.
@@ -70,7 +85,14 @@ impl Session {
                     }
                 }
                 sort_folders(&mut folders);
-                self.accounts.push(AccountState { config, folders, status: SyncStatus::Offline, quota: None, vacation: VacationState::Unknown });
+                self.accounts.push(AccountState {
+                    config,
+                    folders,
+                    status: SyncStatus::Offline,
+                    quota: None,
+                    vacation: VacationState::Unknown,
+                    server_rules: Default::default(),
+                });
             }
         }
         let mut local = Vec::new();
@@ -109,6 +131,11 @@ impl Session {
         if !addr::is_valid_email(&config.email) {
             return Err(CmdError::Params(format!("`{}` is not an email address", config.email)));
         }
+        // The organisation's rules (issue #245): its domains, encrypted connections.
+        self.org_allows_account(&config.email).map_err(CmdError::Params)?;
+        if let Some(why) = self.org_refuses_servers(&config) {
+            return Err(CmdError::Params(why.into()));
+        }
         if self.accounts.iter().any(|a| a.config.email.eq_ignore_ascii_case(&config.email)) {
             return Err(CmdError::Params(format!("{} is already added", config.email)));
         }
@@ -140,9 +167,12 @@ impl Session {
             status: SyncStatus::Connecting,
             quota: None,
             vacation: VacationState::Unknown,
+            server_rules: Default::default(),
         });
         self.save_accounts();
         self.move_to_sending_account();
+        // Its domain may bring its organisation's profile in (several institutions in one).
+        self.refresh_organisation();
         if config.oauth.is_some() {
             self.jobs.push(Job::SignIn { account: config });
         } else if config.has_server() {
@@ -193,6 +223,12 @@ impl Session {
         format!("a{n}")
     }
 
+    /// The account whose mail is being written to a data file, the file, and how many messages
+    /// are in it so far (the Activity panel's; it was a notice every few seconds).
+    pub fn exporting_now(&self) -> Option<(&str, &str, usize)> {
+        self.exporting.as_ref().map(|e| (e.account.as_str(), e.path.as_str(), e.messages))
+    }
+
     /// Write an account's mail to an Outlook data file at `path`.
     pub fn export_pst(&mut self, account: &str, path: &str) -> CmdResult {
         let path = path.trim();
@@ -203,8 +239,13 @@ impl Session {
         let name = if a.config.name.trim().is_empty() { a.config.email.clone() } else { a.config.name.clone() };
         // When flagged messages are due, and when completed ones were done, which only this
         // computer keeps, go into the file too.
-        let follow_up = mailcraft_model::organize::FollowUpDays { due: self.prefs.follow_up.clone(), done: self.prefs.follow_up_done.clone() };
+        let follow_up = mailcraft_model::organize::FollowUpDays {
+            due: self.prefs.follow_up.clone(),
+            done: self.prefs.follow_up_done.clone(),
+            reminder: self.prefs.mail_reminders.clone(),
+        };
         self.jobs.push(Job::ExportPst { account: account.to_string(), path: path.to_string(), name, follow_up });
+        self.exporting = Some(Exporting { account: account.to_string(), path: path.to_string(), messages: 0 });
         Ok(serde_json::json!({ "account": account, "exporting": true }))
     }
 
@@ -212,8 +253,17 @@ impl Session {
     pub(super) fn exported(&mut self, account: &str, messages: usize, left: ExportLeft, done: bool, error: Option<String>) {
         let ExportLeft { skipped, already, occurrences, replaced, folders } = left;
         let name = self.account(account).map(|a| a.config.email.clone()).unwrap_or_default();
+        if !done {
+            if let Some(e) = self.exporting.as_mut().filter(|e| e.account == account) {
+                e.messages = messages;
+            }
+            return;
+        }
+        if self.exporting.as_ref().is_some_and(|e| e.account == account) {
+            self.exporting = None;
+        }
         match (done, error) {
-            (false, _) => self.notice(format!("{name}: {messages} messages exported so far…"), false),
+            (false, _) => {}
             (true, Some(e)) => self.notice(format!("{name} could not be exported: {e}"), true),
             (true, None) => {
                 let mut more = Vec::new();
@@ -336,7 +386,9 @@ impl Session {
             return Err(CmdError::Params(format!("no account `{id}`")));
         };
         self.accounts.retain(|a| a.config.id != id);
+        self.refresh_organisation();
         self.forget_transfers(id);
+        self.forget_archiving(id);
         self.cache.retain(|(a, _), _| a != id);
         // Its messages held for their drafts go with it: kept as MailCraft closes, they'd be
         // written into a removed account's folder, and sent up by a later one of the same id.
@@ -345,6 +397,7 @@ impl Session {
         self.search_folders_changed(id);
         self.importing.running.remove(id);
         self.importing.keeping.remove(id);
+        self.forget_transfers_of(id);
         if leaves != Leaves::ForImport && self.importing.sources.remove(id).is_some() {
             self.save_imports();
         }
@@ -516,6 +569,8 @@ impl Session {
         if by_account.is_empty() {
             return Err(CmdError::Disabled("no account here has its mail on a server".into()));
         }
+        // The servers search one thing at a time: an archive's search stops for this one.
+        self.archive_search_cut();
         self.searches = self.searches.wrapping_add(1).max(1);
         let id = self.searches;
         let sent = self.server_query(&q);
@@ -552,7 +607,16 @@ impl Session {
 
     pub fn update_account(&mut self, mut config: AccountConfig, password: Option<String>) -> CmdResult {
         config.migrate_signature();
+        if let Some(why) = self.org_refuses_servers(&config) {
+            return Err(CmdError::Params(why.into()));
+        }
         let id = config.id.clone();
+        // An account moved to another address is checked as a new one would be: else an
+        // organisation's account could be turned into one of any domain.
+        let moved = self.account(&id).is_some_and(|a| !a.config.email.eq_ignore_ascii_case(&config.email));
+        if moved {
+            self.org_allows_account(&config.email).map_err(CmdError::Params)?;
+        }
         let Some(a) = self.account_mut(&id) else { return Err(CmdError::Params(format!("no account `{id}`"))) };
         let reconnect = !a.config.same_connection(&config) || password.is_some();
         if config.online_only && !config.can_be_online_only() {
@@ -578,6 +642,10 @@ impl Session {
         }
         if reconnect && server {
             self.jobs.push(Job::Start { account: config, password: password.map(Secret) });
+        }
+        if moved {
+            // Its new domain may have a profile of its own.
+            self.refresh_organisation();
         }
         Ok(serde_json::json!({ "updated": id }))
     }
@@ -608,6 +676,11 @@ impl Session {
         let dav = mailcraft_model::DavSettings { caldav, carddav, username };
         let changed = config.dav.clone().unwrap_or_default() != dav || password.is_some();
         config.dav = (dav != mailcraft_model::DavSettings::default()).then_some(dav);
+        // Refused before its password is queued: else the account, unchanged, would be marked
+        // as needing encryption when the job is held back.
+        if let Some(why) = self.org_refuses_servers(&config) {
+            return Err(CmdError::Params(why.into()));
+        }
         let own = config.dav.as_ref().and_then(|d| d.username.as_ref()).is_some();
         if let (Some(pw), true) = (password, own) {
             self.jobs.push(Job::DavPassword { account: config.clone(), password: Secret(pw.to_string()) });
@@ -685,6 +758,7 @@ impl Session {
         for id in &ids {
             self.jobs.push(Job::SyncAll { account: id.clone() });
         }
+        self.transfers_asked(&ids);
         ids.len()
     }
 }
@@ -692,7 +766,7 @@ impl Session {
 /// A calendar or contacts address as typed: empty, or https (`posteo.de:8443` reads as
 /// `https://posteo.de:8443`); plain http only to this computer, so no password crosses the network
 /// in the clear.
-fn dav_address(given: &str) -> Result<String, CmdError> {
+pub(crate) fn dav_address(given: &str) -> Result<String, CmdError> {
     let g = given.trim();
     if g.is_empty() {
         return Ok(String::new());

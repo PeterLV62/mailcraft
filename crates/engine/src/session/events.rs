@@ -27,6 +27,7 @@ impl Session {
             | Event::PgpKeys { .. }
             | Event::PgpDecrypted { .. }) => self.apply_smime(e),
             Event::Status { account, status } => self.status_changed(account, status),
+            Event::Transfer { account, transfer } => self.transfer_went(&account, transfer),
             Event::Folders { account, folders } => self.folders_listed(account, folders),
             Event::FolderChanged { account, folder } => match self.echo_of(&account, &folder) {
                 // The echo of a flag or category changed here: the folder in memory has it already.
@@ -52,7 +53,10 @@ impl Session {
                 self.apply_web_calendar(&account, &calendar, read);
             }
             Event::DirectoryAllowed { account, error } => self.directory_allowed(&account, error),
+            Event::Photo { email, photo, error, .. } => self.photo_came(&email, photo, error),
+            Event::GroupsExpanded { account, groups, error } => self.groups_expanded(&account, groups, error.as_deref()),
             Event::ServerSearched { account, query, keys, error, done } => {
+                self.archive_searched(&account, &query, &keys, error.as_deref(), done);
                 if let Some(ss) = self.server_search.as_mut().filter(|ss| ss.sent == query) {
                     // What's found so far shows at once; the account is done at its last answer.
                     if done {
@@ -100,17 +104,25 @@ impl Session {
                 let left = accounts::ExportLeft { skipped, already, occurrences, replaced, folders: folders_skipped };
                 self.exported(&account, messages, left, done, error)
             }
+            Event::Archived { account, path, messages, archived, skipped, folders_skipped, done, error } => {
+                let report = accounts::ArchiveReport { messages, archived, skipped, folders: folders_skipped };
+                self.archived(&account, &path, report, done, error)
+            }
             Event::Quota { account, used, limit } => {
                 if let Some(a) = self.account_mut(&account) {
                     a.quota = Some((used, limit));
                 }
             }
             Event::Vacation { account, vacation, error } => self.vacation_read(&account, vacation, error),
+            Event::ServerRules { account, rules, error } => self.server_rules_read(&account, rules, error),
+            Event::FreeBusy { account, from, to, answers } => self.free_busy_answered(&account, from, to, answers),
+            Event::Rooms { account, rooms, error } => self.rooms_answered(&account, rooms, error),
             // Its text first (issue #24): shown, and nothing else until the whole message comes.
             Event::Body { key, raw } if mime::is_text_first(&raw) => self.show_body(&key, &raw),
             Event::Body { key, raw } => {
                 self.source_arrived(&key, &raw);
                 self.transfer_arrived(&key, &raw);
+                self.archive_source(&key, false);
                 // The open message's: parsed on another thread, where the window has one.
                 if !self.defer_arrived(&key, &raw) {
                     self.show_body(&key, &raw);
@@ -126,6 +138,7 @@ impl Session {
             Event::BodyFailed { key, error } => {
                 self.source_failed(&key, &error);
                 self.transfer_failed(&key, &error);
+                self.archive_source(&key, true);
                 for w in self.windows.iter_mut().filter(|w| w.key == key && w.parsed.is_none()) {
                     w.error = Some(error.clone());
                 }
@@ -173,7 +186,12 @@ impl Session {
             Event::Releases { releases, error } => {
                 self.update = match error {
                     Some(e) => UpdateCheck::Failed(e),
-                    None => match newer_release(env!("CARGO_PKG_VERSION"), self.build_sha.as_deref(), &releases, self.updates_stable_only) {
+                    None => match newer_release(
+                        env!("CARGO_PKG_VERSION"),
+                        self.build_sha.as_deref(),
+                        &releases,
+                        self.updates_stable_only || self.prefs.updates == crate::policy::Updates::Stable,
+                    ) {
                         Some(r) => UpdateCheck::Available(r.clone()),
                         None => UpdateCheck::UpToDate(releases.first().map(|r| r.tag.clone()).unwrap_or_default()),
                     },
@@ -222,7 +240,13 @@ impl Session {
             let why = if error.is_empty() { String::new() } else { format!(": {error}") };
             // An account that signs in in the browser has no password to ask for.
             let what = if browser { "needs you to sign in again" } else { "needs its password" };
-            self.notice(format!("{who} {what}{why}"), true);
+            // Google asking for an app password: its fixed words alone, which are translated
+            // (issue #164); the password asked for next names the account.
+            if error == mailcraft_model::GOOGLE_APP_PASSWORD_NEEDED {
+                self.notice(error.clone(), true);
+            } else {
+                self.notice(format!("{who} {what}{why}"), true);
+            }
             if !browser && self.asked_password.insert(account.clone()) {
                 self.ask_password.push(account.clone());
             }
@@ -232,8 +256,22 @@ impl Session {
         if matches!(status, SyncStatus::Online { .. }) {
             self.mark_role(&account, FolderRole::Inbox);
         }
+        // What it had under way for Send / Receive stops with it.
+        self.transfers_stopped(&account, &status);
+        let online = matches!(status, SyncStatus::Online { .. });
         if let Some(a) = self.account_mut(&account) {
             a.status = status;
+        }
+        // Its own details, from its organisation's directory (issue #245), once it can be asked.
+        if online {
+            self.ask_own_details();
+            // Its automatic replies, once it's connected (issue #330): while they're on, the
+            // window says so, as Outlook does for Exchange. Exchange and JMAP: asked through the
+            // account's own connection. Not IMAP's ManageSieve at every start: a server that
+            // doesn't answer on its port would hold sending up behind it (they share a thread).
+            if self.account(&account).is_some_and(|a| a.vacation == VacationState::Unknown && !a.is_local() && a.config.is_api()) {
+                let _ = self.load_vacation(&account);
+            }
         }
     }
 
@@ -289,11 +327,11 @@ impl Session {
         let mut failed = None;
         if let Some(a) = self.account_mut(account) {
             a.vacation = match (vacation, error) {
-                (Some(v), None) => VacationState::Loaded(v),
+                (Some(v), None) => VacationState::Loaded(Box::new(v)),
                 (Some(v), Some(e)) => {
                     // Read back after a change that failed: show what the server has.
                     failed = Some(e);
-                    VacationState::Loaded(v)
+                    VacationState::Loaded(Box::new(v))
                 }
                 (None, e) => VacationState::Failed(e.unwrap_or_else(|| "this server doesn't offer automatic replies".into())),
             };
@@ -357,6 +395,17 @@ impl Session {
                 self.save_accounts();
             }
             self.jobs.push(Job::Start { account: config, password: None });
+            // A calendar or address book the last sign-in was refused (a Google account's, signed
+            // in before MailCraft asked for them) is looked for again with this one, not a day on.
+            let refused = self
+                .pim
+                .get(account)
+                .is_some_and(|p| p.dav_checked.is_some() && [&p.caldav_home, &p.carddav_home].into_iter().any(|h| h.as_deref() == Some("")));
+            if refused {
+                self.pim_mut(account).dav_checked = Some(0);
+                self.save_pim(account);
+                self.jobs.push(Job::SyncDav { account: account.to_string() });
+            }
             match other {
                 Some(o) => self.notice(format!("{who} is signed in (as {o})"), false),
                 None => self.notice(format!("{who} is signed in"), false),
