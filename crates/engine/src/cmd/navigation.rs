@@ -7,11 +7,19 @@ use crate::session::Toward;
 pub(super) fn commands() -> Vec<CommandSpec> {
     vec![
         // Send / Receive
-        CommandSpec::new("mail.sync", "Send / Receive all folders", "Send / Receive", |s, v| Ok(json!({"accounts": s.sync_all(p::str(v, "account"))})))
-            .key("F9")
+        CommandSpec::new("mail.sync", "Send / Receive all folders", "Send / Receive", |s, v| {
+            let accounts = s.sync_all(p::str(v, "account"));
+            // Its progress shown, as Outlook shows it, unless the user said not to.
+            s.send_receive.show_asked = s.prefs.open_send_receive && s.send_receive.open().next().is_some();
+            Ok(json!({"accounts": accounts}))
+        })
+        .key("F9")
             .params(r#"{"account"?: string (that account's only, also one that looks only when asked; else all but those)}"#)
             .when(can_connect),
         CommandSpec::new("folder.sync", "Update folder", "Send / Receive", sync_folder).key("Shift+F9").when(can_connect),
+        CommandSpec::new("mail.cancelSync", "Cancel all", "Send / Receive", |s, v| s.cancel_transfers(p::str(v, "account")))
+            .params(r#"{"account"?: string (that account's Send / Receive only, Cancel Task; else every account's)}"#),
+        toggle!("mail.openSyncProgress", "Open progress on Send / Receive", "Send / Receive", open_send_receive),
         CommandSpec::new("edit.undo", "Undo", "Quick access", |s, _| s.undo_last())
             .key("Mod+Z")
             .when(|s| if s.undo.is_empty() { Some("nothing to undo") } else { None }),
@@ -34,7 +42,33 @@ pub(super) fn commands() -> Vec<CommandSpec> {
             None => s.send_outbox(),
         })
         .params(r#"{"key"?: string (one message, even one held back to be sent later; else all that are due)}"#)
-        .when(|s| if s.outbox.is_empty() { Some("the Outbox is empty") } else { None }),
+        .when(|s| if s.outbox.is_empty() { Some("the Outbox is empty") } else { None })
+        .asks(),
+        // Undo Send (issue #135): a message sent, still waiting, back into the form.
+        CommandSpec::new("outbox.undoSend", "Undo send", "Outbox", |s, v| s.undo_send(p::u64(v, "id")))
+            .params(r#"{"id"?: number (a message held to be undone; else the newest)}"#),
+        CommandSpec::new("options.undoSend", "Wait before sending, to undo Send", "File › Options › Mail", |s, v| {
+            if let Some(n) = v.get("seconds") {
+                let n = n.as_u64().filter(|n| *n <= u64::from(crate::session::UNDO_SEND_MAX));
+                let n = n.ok_or_else(|| CmdError::Params(format!("`seconds`: 0 to {}", crate::session::UNDO_SEND_MAX)))?;
+                s.prefs.undo_send_secs = u32::try_from(n).unwrap_or(0);
+            }
+            Ok(json!({"seconds": s.prefs.undo_send_secs}))
+        }).setting("undo_send_secs")
+        .params(r#"{"seconds"?: 0-60 (0: sent at once)}"#),
+        // Issue #327: a message being written saved in Drafts every so often while it changes.
+        CommandSpec::new("options.saveDrafts", "Save drafts as you write", "File › Options › Mail", |s, v| {
+            if let Some(n) = v.get("minutes") {
+                let n = n.as_u64().filter(|n| *n <= u64::from(crate::session::SAVE_DRAFTS_MAX));
+                let n = n.ok_or_else(|| CmdError::Params(format!("`minutes`: 0 to {}", crate::session::SAVE_DRAFTS_MAX)))?;
+                s.prefs.save_drafts_minutes = u32::try_from(n).unwrap_or(0);
+            }
+            Ok(json!({"minutes": s.prefs.save_drafts_minutes}))
+        }).setting("save_drafts_minutes")
+        .params(r#"{"minutes"?: 0-99 (a message being written is saved this often while it changes; 0: never)}"#),
+        CommandSpec::new("options.startIn", "Start in", "File › Options › Mail", start_in).setting("start_in").params(
+            r#"{"open"?: "firstInbox"|"allInboxes"|"last"|"folder" (what opens at the start), "account"?: string, "folder"?: string (the folder, for "folder")}"#,
+        ),
         CommandSpec::new("outbox.edit", "Edit queued message", "Outbox", |s, v| {
             let k = parse_key(v).or_else(|| s.reading.as_ref().map(|r| r.key.clone())).ok_or_else(|| CmdError::Params("`key` is required".into()))?;
             s.edit_outbox(&k)
@@ -59,21 +93,81 @@ pub(super) fn commands() -> Vec<CommandSpec> {
         })
         .params(r#"{"folder": string, "parent"?: string (empty or absent: top level), "account"?: string}"#)
         .when(has_account),
+        CommandSpec::new("folder.order", "Put folder in place", "Folder pane (dragged)", |s, v| {
+            let account = account_param(s, v)?;
+            let folder = p::req_str(v, "folder")?.to_string();
+            match (p::str(v, "before"), p::str(v, "after")) {
+                (Some(t), _) => s.order_folder(&account, &folder, t, false),
+                (None, Some(t)) => s.order_folder(&account, &folder, t, true),
+                (None, None) => Err(CmdError::Params("`before` or `after` (a folder) is required".into())),
+            }
+        })
+        .params(r#"{"folder": string, "before"?: string, "after"?: string (a folder: it goes beside it, moved into its folder first when it's in another), "account"?: string} (the folder pane's order, the user's own from then on)"#)
+        .when(has_account),
+        CommandSpec::new("folder.moveUp", "Move up", "Folder pane › folder menu", |s, v| {
+            let account = account_param(s, v)?;
+            s.reorder_folder(&account, p::req_str(v, "folder")?, -1)
+        })
+        .params(r#"{"folder": string, "account"?: string}"#)
+        .when(has_account),
+        CommandSpec::new("folder.moveDown", "Move down", "Folder pane › folder menu", |s, v| {
+            let account = account_param(s, v)?;
+            s.reorder_folder(&account, p::req_str(v, "folder")?, 1)
+        })
+        .params(r#"{"folder": string, "account"?: string}"#)
+        .when(has_account),
+        CommandSpec::new("folder.sortAZ", "Sort folders A to Z", "Folder pane › account menu", |s, v| {
+            let account = account_param(s, v)?;
+            s.folders_a_to_z(&account)
+        })
+        .params(r#"{"account"?: string} (its folders back in A to Z order)"#)
+        .when(has_account),
         CommandSpec::new("folder.delete", "Delete folder", "Folder › Actions", |s, v| {
             let account = account_param(s, v)?;
             s.delete_folder(&account, p::req_str(v, "folder")?, p::bool(v, "permanent").unwrap_or(false))
         })
         .params(r#"{"folder": string, "permanent"?: bool, "account"?: string}"#)
-        .when(has_account),
+        .when(has_account)
+        .asks(),
         CommandSpec::new("folder.favorite", "Show in Favorites", "Folder › Favorites", |s, v| {
             let account = account_param(s, v)?;
             s.set_favorite(&account, p::req_str(v, "folder")?, p::bool(v, "on"))
         })
         .params(r#"{"folder": string, "on"?: bool, "account"?: string}"#)
         .when(has_account),
+        // A shared mailbox's mail left unread when looked at (issue #203). Not an organisation's
+        // setting: it names the person's own folders, as Favorites do.
+        CommandSpec::new("folder.markReadWhenShown", "Mark as read in the reading pane", "Folder menu", |s, v| {
+            let account = account_param(s, v)?;
+            s.set_marks_read_when_shown(&account, p::req_str(v, "folder")?, p::bool(v, "on"))
+        })
+        .params(r#"{"folder": string, "on"?: bool (none: switch; off: its mail and its subfolders' stays unread when shown in the reading pane), "account"?: string}"#)
+        .when(has_account),
         CommandSpec::new("list.open", "Open message", "Message list", open_message).leaves_body().params(r#"{"key": "account:validity:uid:folder"}"#),
+        // A new-mail notification clicked (issue #273): the message where it is.
+        CommandSpec::new("message.reveal", "Show the message in its folder", "A notification", |s, v| {
+            let k = parse_key(v).ok_or_else(|| CmdError::Params("`key` is required (account:validity:uid:folder)".into()))?;
+            s.reveal_message(&k)
+        })
+        .leaves_body()
+        .params(r#"{"key": "account:validity:uid:folder"} (its folder opened, the Focused or Other tab that has it, a filter hiding it lifted)"#),
         CommandSpec::new("list.select", "Select", "Message list", select).leaves_body().params(r#"{"key": string, "add"?: bool}"#),
         CommandSpec::new("list.selectAll", "Select all", "Message list", select_all).leaves_body().key("Mod+A"),
+        // Issue #358: the checkboxes' header, every message ticked, ticks them all out.
+        CommandSpec::new("list.selectNone", "Select none", "Message list", |s, _| {
+            s.select_no_message();
+            Ok(json!({"selected": s.selection.len()}))
+        })
+        .leaves_body(),
+        // Issue #189: a heading folded away, or its mail shown again, as Outlook's groups.
+        CommandSpec::new("list.foldGroup", "Collapse this group", "Message list (a heading)", |s, v| s.fold_group(p::req_str(v, "heading")?, p::bool(v, "folded")))
+            .params(r#"{"heading": string (as the list shows it: "Today", a sender's name…), "folded"?: bool (default: the other way)}"#),
+        CommandSpec::new("list.collapseAll", "Collapse all groups", "Message list (a heading)", |s, _| s.fold_all(true)),
+        CommandSpec::new("list.expandAll", "Expand all groups", "Message list (a heading)", |s, _| s.fold_all(false)),
+        // The heading the focus is on or under, as Outlook's Left and Right (the other way round
+        // in a right-to-left window, which swaps the keys).
+        CommandSpec::new("list.foldFocused", "Collapse this group", "Message list", |s, _| s.fold_focused(true)).leaves_body().key("Left"),
+        CommandSpec::new("list.showFocused", "Expand this group", "Message list", |s, _| s.fold_focused(false)).leaves_body().key("Right"),
         CommandSpec::new("list.selectRange", "Select to here", "Message list (Shift+click)", |s, v| {
             let k = key_param(s, v)?;
             s.select_range(&k, p::bool(v, "add").unwrap_or(false))
@@ -108,6 +202,8 @@ pub(super) fn commands() -> Vec<CommandSpec> {
         CommandSpec::new("message.read", "Read message", "Reading pane", read_message).params(r#"{"key"?: string}"#),
         CommandSpec::new("message.popOut", "Open in new window", "Message list › Open", |s, v| {
             let k = match parse_key(v) {
+                // One of the user's own replies the open conversation shows from Sent Items (#148).
+                Some(k) if s.reading.as_ref().is_some_and(|r| r.aside.iter().any(|m| m.key == k)) => k,
                 Some(_) => key_param(s, v)?,
                 None => s
                     .focus
@@ -137,6 +233,14 @@ pub(super) fn commands() -> Vec<CommandSpec> {
             Ok(json!({"windows": s.windows.len()}))
         })
         .params(r#"{"key": string}"#),
+        // Issue #391: a message window goes on to the next message in the list, or back, as
+        // Outlook's arrows do.
+        CommandSpec::new("message.windowNext", "Next message", "Message window", |s, v| step_window(s, v, 1))
+            .key("Ctrl+.")
+            .params(r#"{"key": string (the window's message)}"#),
+        CommandSpec::new("message.windowPrevious", "Previous message", "Message window", |s, v| step_window(s, v, -1))
+            .key("Ctrl+,")
+            .params(r#"{"key": string (the window's message)}"#),
         CommandSpec::new("message.source", "View message source", "View › Message (and a message's right-click menu)", message_source)
             .params(r#"{"key"?: string (default: the message read, else the one with the focus), "headers"?: bool (the text: its header only)}"#),
         CommandSpec::new("message.closeSource", "Close the message source", "Message source window", |s, v| {
@@ -145,11 +249,14 @@ pub(super) fn commands() -> Vec<CommandSpec> {
             Ok(json!({"sources": s.sources.len()}))
         })
         .params(r#"{"key": string}"#),
-        CommandSpec::new("message.saveAs", "Save as", "File › Save As", save_message).params(r#"{"path": string}"#).when(has_reading),
-        CommandSpec::new("message.exportPdf", "Save as PDF", "File › Save As", export_pdf).params(r#"{"path": string}"#).when(has_reading),
+        CommandSpec::new("message.saveAs", "Save as", "File › Save as", save_message).params(r#"{"path": string}"#).when(has_reading)
+            .asks(),
+        CommandSpec::new("message.exportPdf", "Save as PDF", "File › Save as", export_pdf).params(r#"{"path": string}"#).when(has_reading)
+            .asks(),
         CommandSpec::new("message.showPictures", "Show pictures", "Reading pane", |s, v| s.show_pictures(p::bool(v, "always").unwrap_or(false)))
             .params(r#"{"always"?: bool}"#)
-            .when(has_reading),
+            .when(has_reading)
+            .asks(),
         CommandSpec::new("message.blockPictures", "Don't show pictures from this sender", "Reading pane", |s, _| s.block_pictures())
             .when(has_reading),
         toggle!("view.html", "Show HTML formatted", "View › Messages", show_html),
@@ -170,15 +277,24 @@ pub(super) fn commands() -> Vec<CommandSpec> {
         // Home › Quick Steps
         CommandSpec::new("quickStep.list", "Quick Steps", "Home › Quick Steps", |s, _| Ok(json!(s.prefs.quick_steps))),
         CommandSpec::new("quickStep.create", "New Quick Step", "Home › Quick Steps", |s, v| {
-            let actions = quick_actions(v)?.ok_or_else(|| CmdError::Params("`actions` is required".into()))?;
-            s.create_quick_step(p::req_str(v, "name")?, actions)
+            let forward = quick_forward(v)?.flatten();
+            let actions = match quick_actions(v)? {
+                Some(a) => a,
+                None if forward.is_some() => Vec::new(),
+                None => return Err(CmdError::Params("`actions` is required".into())),
+            };
+            s.create_quick_step(p::req_str(v, "name")?, actions, forward)
         })
-        .params(QUICK_STEP_PARAMS),
+        .params(QUICK_STEP_PARAMS)
+        // Mail forwarded to whoever it names: agents are asked each time.
+        .asks_when(forwards),
         CommandSpec::new("quickStep.edit", "Edit Quick Step", "Home › Quick Steps", |s, v| {
             let actions = quick_actions(v)?;
-            s.edit_quick_step(p::req_str(v, "name")?, p::str(v, "newName"), actions)
+            s.edit_quick_step(p::req_str(v, "name")?, p::str(v, "newName"), actions, quick_forward(v)?)
         })
-        .params(r#"{"name": string, "newName"?: string, "actions"?: […] (as quickStep.create)}"#),
+        .params(r#"{"name": string, "newName"?: string, "actions"?: […], "forward"?: {…} | null (as quickStep.create; null: none)}"#)
+        // Mail forwarded to whoever it names: agents are asked each time.
+        .asks_when(forwards),
         CommandSpec::new("quickStep.delete", "Delete Quick Step", "Home › Quick Steps", |s, v| s.delete_quick_step(p::req_str(v, "name")?))
             .params(r#"{"name": string}"#),
         CommandSpec::new("quickStep.run", "Do a Quick Step", "Home › Quick Steps", |s, v| {
@@ -186,7 +302,9 @@ pub(super) fn commands() -> Vec<CommandSpec> {
             s.run_quick_step(p::str(v, "name"), index)
         })
         .params(r#"{"name"?: string, "index"?: number (from 0)}"#)
-        .when(has_selection),
+        .on_selection(has_selection)
+        // One that forwards sends mail: agents are asked each time.
+        .asks_when(|s, v| s.quick_step_forwards(p::str(v, "name"), p::u64(v, "index").and_then(|i| usize::try_from(i).ok()))),
         quick_step!(1),
         quick_step!(2),
         quick_step!(3),
@@ -218,6 +336,9 @@ pub(super) fn commands() -> Vec<CommandSpec> {
             .key("Escape"),
         CommandSpec::new("search.server", "Search the server", "Search › end of the results", |s, _| s.search_server())
             .when(|s| s.search.is_none().then_some("search for something first")),
+        // Everything exchanged with one person (issue #178).
+        CommandSpec::new("person.activity", "Everything with this person", "Message › a name above it › its card", person_activity)
+            .params(r#"{"email": string, "query"?: string (narrows each part: the mail as a search does, the rest by words), "limit"?: number (of each part; default 20)}"#),
         CommandSpec::new("folder.more", "Show more from the server", "Folder › end of the list", |s, v| {
             let (account, folder) = match (p::str(v, "account"), p::str(v, "folder")) {
                 (Some(a), Some(f)) => (a.to_string(), f.to_string()),
@@ -229,12 +350,24 @@ pub(super) fn commands() -> Vec<CommandSpec> {
             let step = if s.prefs.keep_messages == 0 { 1000 } else { s.prefs.keep_messages };
             let more = p::u64(v, "more").map_or(step, |n| u32::try_from(n.clamp(1, 100_000)).unwrap_or(step));
             s.show_more(&account, &folder, more)
-        })
+        }).setting("keep_messages")
         .params(r#"{"account"?: string, "folder"?: string (default: the folder on view), "more"?: number (default: as many as Options keeps)}"#),
     ]
 }
 
 pub(super) fn sync_folder(s: &mut Session, _: &Value) -> CmdResult {
+    // In Calendar, People, Tasks or Notes, what they show is read again, as Outlook's Update
+    // Folder does there (issue #142): the mail folder still chosen behind them was.
+    if s.module != crate::Module::Mail {
+        let accounts: Vec<String> = s.accounts.iter().filter(|a| a.config.has_server()).map(|a| a.config.id.clone()).collect();
+        for account in &accounts {
+            let job = mailcraft_model::Job::SyncDav { account: account.clone() };
+            if !s.jobs.contains(&job) {
+                s.push_job(job);
+            }
+        }
+        return Ok(json!({"accounts": accounts.len()}));
+    }
     let mut n = 0;
     let folders: Vec<(String, String)> = match &s.view {
         View::Folder { account, folder } => vec![(account.clone(), folder.clone())],
@@ -260,6 +393,28 @@ pub(super) fn open_folder(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"messages": s.list.len()}))
 }
 
+/// What opens at the start (issue #172): set when `open` is given, and said.
+fn start_in(s: &mut Session, v: &Value) -> CmdResult {
+    use crate::session::StartIn;
+    if let Some(open) = p::str(v, "open") {
+        s.prefs.start_in = match open {
+            "firstInbox" => StartIn::FirstInbox,
+            "allInboxes" => StartIn::AllInboxes,
+            "last" => StartIn::Last,
+            "folder" => {
+                let account = p::req_str(v, "account")?.to_string();
+                let folder = p::req_str(v, "folder")?.to_string();
+                if s.folder(&account, &folder).is_none() {
+                    return Err(CmdError::Params(format!("no folder `{folder}` in account `{account}`")));
+                }
+                StartIn::Folder { account, folder }
+            }
+            other => return Err(CmdError::Params(format!("`open`: firstInbox, allInboxes, last or folder, not `{other}`"))),
+        };
+    }
+    serde_json::to_value(&s.prefs.start_in).map_err(|e| CmdError::Failed(e.to_string()))
+}
+
 pub(super) fn unified(s: &mut Session, v: &Value) -> CmdResult {
     let role = match p::str(v, "role") {
         Some(r) => FolderRole::from_code(r).ok_or_else(|| CmdError::Params(format!("unknown folder role `{r}`")))?,
@@ -269,7 +424,7 @@ pub(super) fn unified(s: &mut Session, v: &Value) -> CmdResult {
     Ok(json!({"messages": s.list.len()}))
 }
 
-pub(super) const QUICK_STEP_PARAMS: &str = r#"{"name": string, "actions": [{"do": "markRead"|"flag"|"pin"} | {"do": "categorize", "value": name} | {"do": "moveTo", "value": folder} | {"do": "moveToRole", "value": "archive"|"trash"|…} | {"do": "delete"}] (a move comes last; one at most)}"#;
+pub(super) const QUICK_STEP_PARAMS: &str = r#"{"name": string, "actions": [{"do": "markRead"|"flag"|"pin"} | {"do": "categorize", "value": name} | {"do": "moveTo", "value": folder} | {"do": "moveToRole", "value": "archive"|"trash"|…} | {"do": "delete"}] (a move comes last; one at most), "forward"?: {"to": addresses, "addToSubject"?: string} (each message forwarded and sent first; actions may then be left out)}"#;
 
 /// A Quick Step's `actions`, when given.
 pub(super) fn quick_actions(v: &Value) -> Result<Option<Vec<mailcraft_model::organize::RuleAction>>, CmdError> {
@@ -277,6 +432,57 @@ pub(super) fn quick_actions(v: &Value) -> Result<Option<Vec<mailcraft_model::org
         None | Some(Value::Null) => Ok(None),
         Some(a) => serde_json::from_value(a.clone()).map(Some).map_err(|e| CmdError::Params(format!("actions: {e}"))),
     }
+}
+
+/// Whether a Quick Step made or changed with `v` forwards mail (`forward` given, not `null`).
+fn forwards(_: &Session, v: &Value) -> bool {
+    v.get("forward").is_some_and(|f| !f.is_null())
+}
+
+/// A Quick Step's `forward`: not given (`None`), taken away (`null`), or what it is.
+pub(super) fn quick_forward(v: &Value) -> Result<Option<Option<crate::session::quick_steps::QuickForward>>, CmdError> {
+    match v.get("forward") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(f) => serde_json::from_value(f.clone()).map(|f| Some(Some(f))).map_err(|e| CmdError::Params(format!("forward: {e}"))),
+    }
+}
+
+/// Everything exchanged with one person, as JSON: each part's first `limit` and its count.
+fn person_activity(s: &mut Session, v: &Value) -> CmdResult {
+    let email = p::req_str(v, "email")?;
+    if !email.contains('@') {
+        return Err(CmdError::Params(format!("not an address: {email}")));
+    }
+    let limit = p::u64(v, "limit").map_or(20, |n| usize::try_from(n).unwrap_or(usize::MAX)).clamp(1, 1_000);
+    let a = s.person_activity(email).refined(p::str(v, "query").unwrap_or(""));
+    let threads: Vec<Value> = a
+        .threads
+        .iter()
+        .take(limit)
+        .map(|t| json!({"subject": t.subject, "latest": t.latest, "messages": t.messages.iter().map(|m| json!({"key": m.key.to_id(), "subject": m.subject, "from": m.from.email, "date": m.when()})).collect::<Vec<_>>()}))
+        .collect();
+    let files: Vec<Value> = a
+        .files
+        .iter()
+        .take(limit)
+        .map(|f| json!({"name": f.name, "size": f.size, "key": f.key.to_id(), "index": f.index, "date": f.date, "fromThem": f.from_them}))
+        .collect();
+    let links: Vec<Value> = a.links.iter().take(limit).map(|l| json!({"url": l.url, "key": l.key.to_id(), "date": l.date})).collect();
+    let meetings: Vec<Value> = a
+        .meetings
+        .iter()
+        .take(limit)
+        .map(|m| json!({"account": m.account, "uid": m.uid, "summary": m.summary, "start": m.start, "end": m.end, "theirs": m.theirs}))
+        .collect();
+    let people: Vec<Value> = a.people.iter().take(limit).map(|x| json!({"name": x.name, "email": x.email, "count": x.count})).collect();
+    Ok(json!({
+        "email": a.email, "name": a.name, "addresses": a.addresses, "contact": a.contact.as_ref().map(|(acc, uid)| json!({"account": acc, "uid": uid})),
+        "messages": a.message_count(), "threads": threads, "threadCount": a.threads.len(),
+        "files": files, "fileCount": a.files.len(), "links": links, "linkCount": a.links.len(),
+        "meetings": meetings, "meetingCount": a.meetings.len(), "people": people, "peopleCount": a.people.len(),
+        "found": {"phones": a.found.phones, "websites": a.found.websites}, "notDownloaded": a.not_downloaded, "cutShort": a.cut_short,
+    }))
 }
 
 pub(super) fn open_message(s: &mut Session, v: &Value) -> CmdResult {
@@ -314,6 +520,12 @@ const BY: &str = r#"{"by"?: number (rows to go: default 1)}"#;
 
 fn by(v: &Value) -> i64 {
     p::u64(v, "by").map_or(1, |n| i64::try_from(n.clamp(1, 10_000)).unwrap_or(1))
+}
+
+/// The window of the message `key` names goes on `by` messages in the list (issue #391).
+fn step_window(s: &mut Session, v: &Value, by: i64) -> CmdResult {
+    let k = parse_key(v).ok_or_else(|| CmdError::Params("`key` is required (the window's message)".into()))?;
+    s.step_window(&k, by)
 }
 
 /// A message's source in a window of its own (issue #27); its text, as shown there, comes back.

@@ -78,6 +78,16 @@ pub struct Flags {
     /// Other keywords (RFC 3501 §2.3.2): categories (`$label1`, `work`…), `$Pinned`, `$Junk`…
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keywords: Vec<String>,
+    /// The day its follow-up is due (days since the epoch), as a server that keeps it says:
+    /// Exchange and Microsoft 365 keep it on the message, as Outlook sets it. An IMAP server
+    /// keeps none (MailCraft keeps those days itself).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_up_due: Option<i64>,
+    /// When its flag reminds (Unix seconds), as a server that keeps it says (gap 9): Exchange and
+    /// Microsoft 365 keep a flag's reminder on the message (`PidLidReminderSet`, its signal
+    /// time), as Outlook sets it. An IMAP server keeps none (MailCraft keeps those itself).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reminder: Option<i64>,
 }
 
 /// The keyword that pins a message to the top of its folder.
@@ -257,6 +267,11 @@ pub struct Summary {
     /// `List-Unsubscribe`, `Precedence: bulk`, `Auto-Submitted`). Such mail goes to Other.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub bulk: bool,
+    /// The mailing list it came through, as its `List-Id` says (RFC 2919: a name and the list's
+    /// id, `Team news <news.example.org>`), for rules to tell lists apart (issue #288); empty
+    /// for other mail, and for mail cached before.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub list_id: String,
     /// How important the sender marked it: 1 high, -1 low, 0 normal (`Importance`, `X-Priority`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub importance: i8,

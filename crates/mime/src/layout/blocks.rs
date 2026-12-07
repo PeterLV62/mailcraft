@@ -18,6 +18,12 @@ pub(super) struct Ctx {
     pub(super) size: u16,
     /// Text here is bold, as the boxes around set it (a cell's `font-weight`).
     pub(super) bold: bool,
+    /// Text here is in italics, as the boxes around set it (a cell's `font-style`).
+    pub(super) italic: bool,
+    /// The typefaces of text here, as the boxes around write them (a cell's `font-family`).
+    pub(super) face: Option<String>,
+    /// The typefaces the text's marks are of, as they came ([`crate::html::typeface_mark`]).
+    pub(super) faces: std::cell::RefCell<Vec<String>>,
 }
 
 /// What's known of the box a part is in.
@@ -103,15 +109,23 @@ impl Ctx {
     }
 }
 
-/// `f` with the text colour, size and weight `n` sets, if it sets them, as CSS inherits them.
+/// `f` with the text colour, size, weight, slant and typeface `n` sets, if it sets them, as CSS
+/// inherits them.
 pub(super) fn colored<R>(ctx: &mut Ctx, n: &Node, f: impl FnOnce(&mut Ctx) -> R) -> R {
     let size = n.text_size(ctx.size);
     let saved_size = std::mem::replace(&mut ctx.size, size);
     let bold = n.bold(ctx.bold);
     let saved_bold = std::mem::replace(&mut ctx.bold, bold);
+    let italic = n.italic(ctx.italic);
+    let saved_italic = std::mem::replace(&mut ctx.italic, italic);
+    let saved_face = n.typefaces().map(|face| ctx.face.replace(face.to_string()));
     let r = colored_only(ctx, n, f);
     ctx.size = saved_size;
     ctx.bold = saved_bold;
+    ctx.italic = saved_italic;
+    if let Some(face) = saved_face {
+        ctx.face = face;
+    }
     r
 }
 
@@ -132,12 +146,18 @@ fn colored_only<R>(ctx: &mut Ctx, n: &Node, f: impl FnOnce(&mut Ctx) -> R) -> R 
     }
 }
 
-/// Whether a cell holds its place in its row: one with something in it or behind it, or one
-/// that says how wide or tall it is (a spacer). An empty cell that says neither is left out; one
-/// that does was too, and what came after it in the row moved into its place (a progress bar's
-/// first step stood at its column's edge, its line gone from before it).
+/// Whether a cell holds its place in its row: one with something in it or behind it, a line
+/// along it, or one that says how wide or tall it is (a spacer). An empty cell that says none of
+/// these is left out; one that does was too, and what came after it in the row moved into its
+/// place (a progress bar's first step stood at its column's edge, its line gone from before it;
+/// a signature's line between its logo and its details, discussion #275).
 fn held(c: &Cell) -> bool {
-    !c.blocks.is_empty() || c.background.is_some() || c.background_image.is_some() || c.width.is_some() || c.height.is_some()
+    !c.blocks.is_empty()
+        || c.background.is_some()
+        || c.background_image.is_some()
+        || c.width.is_some()
+        || c.height.is_some()
+        || c.borders.iter().any(Option::is_some)
 }
 
 /// The room inside a `table`'s cell: its own (`padding`), and above its first box the room that
@@ -187,7 +207,7 @@ pub(super) fn blocks(kids: &[Kid], ctx: &mut Ctx, depth: usize) -> Vec<Block> {
     let flush = |pending: &mut String, out: &mut Vec<Block>, ctx: &Ctx| {
         if pending.chars().any(|c| !c.is_whitespace()) || pending.contains("<img") {
             // With the sizes the text was marked with as it was written ([`super::ready`]).
-            let rich = |html: &str| crate::html::html_to_rich_within(html, crate::HTML_MAX, false);
+            let rich = |html: &str| crate::html::html_to_rich_within(html, crate::HTML_MAX, false, &ctx.faces.borrow());
             let rich = match &ctx.color {
                 Some(c) => rich(&format!("{}<div style=\"color:{c}\">{}</div>", ctx.css, pending)),
                 None => rich(&format!("{}{}", ctx.css, pending)),
@@ -205,6 +225,20 @@ pub(super) fn blocks(kids: &[Kid], ctx: &mut Ctx, depth: usize) -> Vec<Block> {
     for k in kids {
         match k {
             Kid::El(n) if n.hidden() => {}
+            // A link around boxes (issue #225: an Apple Mail rich link card, a table with a
+            // picture in a link): read as a box, what it holds opens the link where it has none
+            // of its own. The table came out with no link at all.
+            Kid::El(n) if depth < MAX_DEPTH && n.box_link().is_some() => {
+                let Some(link) = n.box_link() else { continue };
+                flush(&mut pending, &mut out, ctx);
+                let mut inner = blocks(&[Kid::El(n.unlinked())], ctx, depth + 1);
+                super::each_span(&mut inner, &mut |s| {
+                    if s.link.is_none() {
+                        s.link = Some(link.clone());
+                    }
+                });
+                out.extend(inner);
+            }
             // A divider: a line as wide as the box says (one for each way of writing it that a
             // template gives, the one for Outlook and the one for the others).
             Kid::El(n) if n.rule().is_some() => {
@@ -232,7 +266,7 @@ pub(super) fn blocks(kids: &[Kid], ctx: &mut Ctx, depth: usize) -> Vec<Block> {
             }
             Kid::El(n) if n.tag == "table" && depth < MAX_DEPTH => {
                 flush(&mut pending, &mut out, ctx);
-                let rows: Vec<Vec<Cell>> = colored(ctx, n, |ctx| {
+                let mut rows: Vec<Vec<(Cell, usize)>> = colored(ctx, n, |ctx| {
                     n.rows()
                         .into_iter()
                         .map(|(tr, row)| {
@@ -254,7 +288,7 @@ pub(super) fn blocks(kids: &[Kid], ctx: &mut Ctx, depth: usize) -> Vec<Block> {
                                     if c.tag == "th" && c.style("font-weight").is_none_or(|w| w != "normal" && w != "400") {
                                         each_span(&mut content, &mut |s| s.bold = true);
                                     }
-                                    Cell {
+                                    let cell = Cell {
                                         width: c.width().or_else(|| picture_width(&content)),
                                         blocks: content,
                                         background: c.background().or(row_bg),
@@ -268,16 +302,36 @@ pub(super) fn blocks(kids: &[Kid], ctx: &mut Ctx, depth: usize) -> Vec<Block> {
                                         valign: c.valign().or(row_valign).unwrap_or(VAlign::Middle),
                                         height: c.min_height().max(row_height),
                                         radius: c.radius(),
-                                    }
+                                    };
+                                    (cell, super::row_spans::rows_spanned(c.attr("rowspan")))
                                 })
-                                .filter(held)
-                                .collect::<Vec<Cell>>()
+                                .filter(|(c, _)| held(c))
+                                .collect::<Vec<(Cell, usize)>>()
                         })
                         .filter(|r| !r.is_empty())
                         .collect()
                 });
                 if rows.is_empty() {
                     continue;
+                }
+                // The widths its `<col>`s give its columns: the first row's cells', where they set
+                // none (a width in one row is its column's). Google Sheets' (sent from Gmail) sets
+                // them there alone, its columns shrunk to their words (#393).
+                let cols = n.column_widths();
+                if let Some(first) = rows.first_mut() {
+                    let mut at = 0usize;
+                    for (c, _) in first.iter_mut() {
+                        let span = usize::from(c.span.max(1));
+                        if span == 1 && c.width.is_none() {
+                            c.width = cols.get(at).copied().flatten();
+                        }
+                        at = at.saturating_add(span);
+                    }
+                }
+                // A cell spanning rows beside them (discussion #275), as a browser lays it out.
+                let mut rows = super::row_spans::fold(rows, Some(n.cell_spacing()), Some(n.cell_padding()));
+                if n.collapses() {
+                    super::collapse::share_lines(&mut rows);
                 }
                 out.push(Block::Table(Table {
                     rows,
@@ -565,12 +619,14 @@ pub(super) fn blocks(kids: &[Kid], ctx: &mut Ctx, depth: usize) -> Vec<Block> {
             }
             // A table past what's laid out: read as blocks, one cell after another. A text table
             // here, of box-drawing lines in a monospace font, is no part of a layout.
-            Kid::El(n) if n.tag == "table" || n.has_table(0) => write_flat(k, &mut pending, ctx.size, ctx.bold),
+            Kid::El(n) if n.tag == "table" || n.has_table(0) => {
+                write_flat(k, &mut pending, ctx.size, ctx.bold, ctx.italic, ctx.face.as_deref(), &ctx.faces)
+            }
             k => {
                 if matches!(k, Kid::El(n) if parted(n, &pending)) {
                     pending.push_str("<br>");
                 }
-                write_shown(k, &mut pending, ctx.size, ctx.bold);
+                write_shown(k, &mut pending, ctx.size, ctx.bold, ctx.italic, ctx.face.as_deref(), &ctx.faces);
             }
         }
     }
